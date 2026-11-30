@@ -18,6 +18,9 @@ val localProperties = Properties().apply {
 fun signingSetting(name: String): String? =
     providers.gradleProperty(name).orNull ?: System.getenv(name) ?: localProperties.getProperty(name)
 
+// An opt-in debug build can be installed alongside the upstream-signed app for font comparisons.
+val cjkPreview = providers.gradleProperty("cjkPreview").orNull == "true"
+
 android {
     namespace = "me.leaver.rexpocket"
     compileSdk = 36
@@ -29,6 +32,8 @@ android {
         targetSdk = 35
         versionCode = 36
         versionName = "0.1.11"
+        manifestPlaceholders["appLabel"] = "@string/app_name"
+        buildConfigField("boolean", "UPDATES_ENABLED", "true")
 
         // The tailnet and Ghostty libraries are built for arm64 only, so the APK must not claim the other ABIs either.
         ndk.abiFilters += "arm64-v8a"
@@ -46,6 +51,15 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (cjkPreview) {
+                applicationIdSuffix = ".cjkpreview"
+                versionNameSuffix = "-cjk-preview"
+                manifestPlaceholders["appLabel"] = "RexPocket CJK Preview"
+                // Upstream releases cannot update this separately installed comparison app.
+                buildConfigField("boolean", "UPDATES_ENABLED", "false")
+            }
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")

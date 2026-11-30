@@ -9,8 +9,10 @@ internal data class TerminalFont(
     val assets: List<FontAsset>,
     val downloadMb: Int,
     val nerd: Boolean = false,
+    val cacheVersion: String = "v3.4.0",
+    val includesChinese: Boolean = false,
 ) {
-    val cacheKey: String get() = if (id == "jetbrains-mono") "jetbrains-mono-v1" else "$id-v3.4.0"
+    val cacheKey: String get() = "$id-$cacheVersion"
 }
 
 /** Immutable upstream revisions and hashes: never accept an unverified font download. */
@@ -24,7 +26,15 @@ internal object FontCatalog {
                 FontAsset("JetBrainsMono-Bold.ttf", "d22c4f3821d725eb01210d278d95dfcfcaadc34699a06658d47c8a5cc5830ada", weight = 700),
                 FontAsset("JetBrainsMono-Italic.ttf", "6dc8e1322d4b2013b64e277bf66abc6748207c46a590471d4296876c2c235d0c", italic = true),
                 FontAsset("JetBrainsMono-BoldItalic.ttf", "cec9b489af5c98a94cb8d8d8708ef1640cca0f296b207de1f50b2dd95e967bdf", weight = 700, italic = true),
-            ), 1),
+            ), 1, cacheVersion = "v1"),
+        // A single family supplies both half-width Latin and full-width Chinese glyphs.
+        // Regular and Italic are upstream styles; Android synthesizes the bold styles.
+        TerminalFont("lxgw-bright-code-gb", "LXGW Bright Code GB",
+            "https://raw.githubusercontent.com/lxgw/LxgwBright-Code/6e94742c2d741e77dafdb11322f4c64b4ea3058a/LxgwBrightCodeGB",
+            listOf(
+                FontAsset("LXGWBrightCodeGB-Regular.ttf", "9924ab140a61f29e50bb1084f7cd4d2d140b5d4f4c408a024b7662190bcac2ba"),
+                FontAsset("LXGWBrightCodeGB-Italic.ttf", "4e3f5fd383abff613b52e07e2869c497c58fab9773faf34626e6aff03ebdc822", italic = true),
+            ), 30, cacheVersion = "26.10.22", includesChinese = true),
         TerminalFont("jetbrains-nerd", "JetBrains Mono Nerd Font", "$NERD/JetBrainsMono/Ligatures", listOf(
             FontAsset("JetBrainsMonoNerdFontMono-Regular.ttf", "f01031f40e48dc29e1112e6b0b0450a2c6cd097f3f35cfff05c55cb311f8034c", "Regular"),
             FontAsset("JetBrainsMonoNerdFontMono-Bold.ttf", "5bdd4a873f3cd32f882d2c55545089123926e27707d5880fc9eaf84eb01b6686", "Bold", 700),

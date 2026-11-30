@@ -164,6 +164,9 @@ change.
 
 ## Build
 
+For the optional Chinese-spacing font and a side-by-side Android comparison build, see
+[Chinese terminal spacing](docs/cjk-font-spacing.md).
+
 Requires JDK 17, the Android SDK (platform 36) with an NDK, and python3 with curl.
 
 ```sh

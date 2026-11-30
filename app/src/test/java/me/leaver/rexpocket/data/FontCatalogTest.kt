@@ -24,4 +24,15 @@ class FontCatalogTest {
     @Test fun existingJetBrainsCacheRemainsCompatible() {
         assertEquals("jetbrains-mono-v1", FontCatalog.find("jetbrains-mono")!!.cacheKey)
     }
+
+    @Test fun existingNerdCachesRemainCompatible() {
+        for (id in listOf("jetbrains-nerd", "fira-code-nerd", "hack-nerd", "meslo-nerd")) {
+            assertEquals("$id-v3.4.0", FontCatalog.find(id)!!.cacheKey)
+        }
+    }
+
+    @Test fun aFontRevisionGetsAnIndependentCache() {
+        val font = FontCatalog.find("lxgw-bright-code-gb")!!
+        assertNotEquals(font.cacheKey, font.copy(cacheVersion = "next-version").cacheKey)
+    }
 }

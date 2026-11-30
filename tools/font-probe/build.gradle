@@ -1,0 +1,31 @@
+plugins { id 'java' }
+
+repositories { mavenCentral() }
+
+configurations.configureEach {
+    exclude group: 'androidx.test', module: 'monitor'
+    exclude group: 'androidx.test.espresso', module: 'espresso-idling-resource'
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.18.1'
+    def androidJar = providers.gradleProperty('androidJar').getOrElse('')
+    if (androidJar.isEmpty()) {
+        throw new GradleException('Pass -PandroidJar=/absolute/path/to/Android-SDK/platforms/android-35/android.jar (API 35 or newer).')
+    }
+    testImplementation files(androidJar)
+    testImplementation files('libs/monitor.jar', 'libs/espresso-idling-resource.jar')
+}
+
+test {
+    maxHeapSize = '1024m'
+    maxParallelForks = 1
+    systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+    systemProperty 'probe.fontRoot', file(providers.gradleProperty('fontRoot').getOrElse('fonts')).absolutePath
+    systemProperty 'probe.output', file('results').absolutePath
+    ['javax.net.ssl.trustStore','http.proxyHost','http.proxyPort','https.proxyHost','https.proxyPort','http.nonProxyHosts'].each {
+        if (System.getProperty(it) != null) systemProperty it, System.getProperty(it)
+    }
+    testLogging { events 'passed', 'failed', 'standardOut', 'standardError'; exceptionFormat 'full' }
+}

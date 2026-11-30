@@ -129,6 +129,10 @@ App 会把最近几小时的日志留在手机上，所以问题发生之后再�
 
 ## 构建
 
+中文间距过大时，可在「设置 → 终端字体」中试用新增的 **LXGW Bright Code GB**（约 30 MB，文楷风格）。
+使用 `-PcjkPreview=true` 构建的调试包可与正式版并排安装。测量结果、构建验证与手机对比步骤见
+[中文终端间距说明](docs/cjk-font-spacing.md)。
+
 需要 JDK 17 和 Android SDK（platform 36）。
 
 ```sh

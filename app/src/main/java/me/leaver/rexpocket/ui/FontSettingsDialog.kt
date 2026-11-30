@@ -44,7 +44,7 @@ internal fun FontSettingsDialog(
                 Text(stringResource(R.string.terminal_font_hint))
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    "Aa 0O 1l {} [] →\n\uE0B0 \uF07B \uE718 \uDB80\uDE4B",
+                    "Aa 0O 1l {} [] →\n中文间距测试，。！？\n\uE0B0 \uF07B \uE718 \uDB80\uDE4B",
                     fontFamily = FontFamily(typeface),
                 )
                 FontOption(
@@ -53,11 +53,14 @@ internal fun FontSettingsDialog(
                     state.selected == SYSTEM_FONT, enabled,
                 ) { onSelect(SYSTEM_FONT) }
                 for (font in FontCatalog.fonts) {
-                    val detail = when {
+                    val status = when {
                         state.downloading == font.id -> stringResource(R.string.terminal_font_downloading, (state.progress * 100).toInt())
                         font.id in state.available -> stringResource(R.string.terminal_font_saved)
-                        else -> stringResource(R.string.terminal_font_download)
+                        else -> stringResource(R.string.terminal_font_download, font.downloadMb)
                     }
+                    val detail = if (font.includesChinese) {
+                        status + "\n" + stringResource(R.string.terminal_font_chinese_detail)
+                    } else status
                     FontOption(
                         font.name,
                         detail,
