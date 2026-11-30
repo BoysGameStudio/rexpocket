@@ -5,8 +5,9 @@ glyphs come from the same family, with one-cell and two-cell advances that match
 change the terminal's character widths, cursor positions, selection, or horizontal glyph scaling.
 
 The investigation starts at RexPocket `63016256a9826ebd52884ee4e3c327a7251498e3` (0.1.11).
-The reported device has not been reproduced directly. The findings below distinguish source
-inspection and font-file measurements from Android rendering and device acceptance.
+The measurements below distinguish source inspection and font-file measurements from native
+Android rendering and user-reported device feedback. On 2026-11-30, the reporting user confirmed
+that the CI preview substantially improved Chinese spacing on their device.
 
 ## Why switching between Latin fonts can leave Chinese gaps
 
@@ -120,7 +121,7 @@ The [multi-size measurements](cjk-font-probe-sizes.tsv) retain the per-style res
 ```
 
 The debug APK is produced under `app/build/outputs/apk/debug/`. With this property its application
-ID is `me.leaver.rexpocket.cjkpreview`, its launcher label is **RexPocket CJK Preview**, and its
+ID is `me.leaver.rexpocket.cjkpreview`, its launcher label is **RexPocket**, and its
 version ends with `-cjk-preview`. It installs alongside the upstream app and has separate saved
 hosts and settings. Add the same host in this comparison app, then choose **Terminal font →
 LXGW Bright Code GB** and wait for the two files to finish downloading.
@@ -143,10 +144,13 @@ libraries were built from the pinned source; no native build tasks were excluded
 | APK signature | Android debug signature verified |
 | Native alignment | ZIP and all arm64 ELF LOAD segments pass 16 KiB alignment checks |
 
-The APK is 34,188,055 bytes. Its SHA-256 is
+The original local comparison APK, with the longer launcher label recorded above, is
+34,188,055 bytes. Its SHA-256 is
 `b575b80ec264d912900baecbda5f6d4c58623a8f0454bf1386221af36d2e664b`.
-It requires an arm64 Android device on Android 8 or newer. The comparison build has not been
-installed on the reporting user's phone, so the following visual acceptance remains necessary.
+It requires an arm64 Android device on Android 8 or newer. Subsequent GitHub CI builds have their
+own checksums and build metadata. The reporting user has confirmed improved spacing in the first
+CI preview; the checklist below covers additional visual and interaction cases that were not
+individually confirmed in that feedback.
 
 ## Device acceptance
 

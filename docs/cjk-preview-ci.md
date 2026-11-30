@@ -15,7 +15,11 @@ After the build succeeds:
 - Manual runs can disable `publish_release` and retain only the Actions artifact.
 - If publication fails, the release job fails and its summary links to the already uploaded build artifact. A successful build is not reported as a successful release.
 
-The application ID is `me.leaver.rexpocket.cjkpreview`, the label is **RexPocket CJK Preview**, and the build disables the upstream updater. It installs alongside the official app. The workflow checks the packaged application ID before uploading it. It produces an arm64 debug preview; actual font appearance still needs testing on the phone. Select **LXGW Bright Code GB** in font settings.
+The application ID is `me.leaver.rexpocket.cjkpreview`, the launcher label is **RexPocket**, and the build disables the upstream updater. It installs alongside the official app. The workflow checks the packaged application ID before uploading it. It produces an arm64 debug preview. On 2026-11-30 the reporting user confirmed that the first CI build substantially improved Chinese spacing on their device; this is visual feedback for their use case, not a complete device regression test. Select **LXGW Bright Code GB** in font settings.
+
+### Application display name
+
+`app/src/main/AndroidManifest.xml` uses `android:label="${appLabel}"`. The Gradle default config maps `appLabel` to `@string/app_name`, whose English and Chinese resources both say `RexPocket`. Preview builds inherit this short name. To change the displayed name in future, edit the `app_name` string resources. The APK filename and GitHub release title are configured separately in the workflow; neither controls the Android launcher label.
 
 ## Build and validation
 

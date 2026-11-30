@@ -55,7 +55,6 @@ android {
             if (cjkPreview) {
                 applicationIdSuffix = ".cjkpreview"
                 versionNameSuffix = "-cjk-preview"
-                manifestPlaceholders["appLabel"] = "RexPocket CJK Preview"
                 // Upstream releases cannot update this separately installed comparison app.
                 buildConfigField("boolean", "UPDATES_ENABLED", "false")
             }
