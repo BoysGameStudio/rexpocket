@@ -30,8 +30,8 @@ android {
         applicationId = "me.leaver.rexpocket"
         minSdk = 26
         targetSdk = 35
-        versionCode = 36
-        versionName = "0.1.11"
+        versionCode = 38
+        versionName = "0.1.13"
         manifestPlaceholders["appLabel"] = "@string/app_name"
         buildConfigField("boolean", "SELF_UPDATE", "true")
 
@@ -58,6 +58,12 @@ android {
                 manifestPlaceholders["appLabel"] = "RexPocket Multi-host"
                 buildConfigField("boolean", "SELF_UPDATE", "false")
             }
+        }
+        create("dev") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".dev"
+            buildConfigField("boolean", "SELF_UPDATE", "false")
+            matchingFallbacks += "debug"
         }
         release {
             isMinifyEnabled = false

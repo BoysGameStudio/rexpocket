@@ -61,9 +61,9 @@ CI builds with `-PmultiHostPreview=true` and verifies the application ID is
 with `adb install -r RexPocket-MultiHost-Preview.apk`. The app is labeled
 RexPocket Multi-host. It is separate from the official package, and has its own
 host settings, SSH credentials and Tailscale registration. The upstream updater
-is disabled for this preview. The source baseline remains 0.1.11; its version
-code does not need to exceed the official package's because the application IDs
-differ. Do not uninstall the official app to install the preview. CI uses a debug
+is disabled for this preview. The source baseline is upstream 0.1.13 (version code 38). The independent
+application ID is intentional for side-by-side testing, not a workaround for an
+outdated source baseline. Do not uninstall the official app to install the preview. CI uses a debug
 signing key, which may change between runners; updating an already installed
 preview requires the same certificate (or reinstalling only that preview after
 saving its configuration). This does not alter official release versioning.
