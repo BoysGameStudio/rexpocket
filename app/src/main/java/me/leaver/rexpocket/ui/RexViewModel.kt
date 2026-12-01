@@ -105,6 +105,9 @@ sealed interface Route {
     data object Term : Route
 }
 
+/** Captured from the rendered terminal, not reconstructed from a late callback. */
+data class TerminalTarget(val hostId: String, val sessionId: String, val blockId: String)
+
 class RexViewModel(app: Application) : AndroidViewModel(app) {
     private val store = HostStore(app)
     private val tailscaleBox = TailscaleBox(app)
@@ -152,6 +155,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     private val terminalCoordinator = TerminalCoordinator(viewModelScope)
     private val foregroundState = MutableStateFlow(true)
     private var openingJob: Job? = null
+    private var displayedPane: Pair<String, String>? = null
     private var restored = false
     private var watchLabel: String? = null
 
@@ -175,7 +179,18 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         if (connections[id] !== c) return
         c.state = state
         _hostStates.value = _hostStates.value + (id to state)
-        if (_selectedHostId.value == id) _pocket.value = state
+        if (_selectedHostId.value == id) {
+            val pane = shownPane(state)
+            // Treat a new concrete pane on the same host as a new interaction generation.
+            // A temporarily missing view during reconnect is not a navigation event.
+            if (route.value == Route.Term && pane != null && displayedPane != pane) {
+                _terminalEpoch.value += 1
+                displayedPane = pane
+                queueTerminalCleanup()
+                clearUpload()
+            }
+            _pocket.value = state
+        }
     }
 
     private fun updateWatchNotification() {
@@ -314,10 +329,16 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     /** The file going to the shown pane right now, if any: the terminal shows it in a pill. */
     private val _upload = MutableStateFlow<UploadStatus?>(null)
     val upload: StateFlow<UploadStatus?> = _upload
-    private var uploadJob: Job? = null
-    private var uploadFile: File? = null
-    private var uploadSession: String? = null
-    private var uploadBlock: String? = null
+    private class UploadAttempt(
+        val epoch: Long,
+        val session: PocketSession,
+        val target: TerminalTarget,
+        var name: String,
+    ) {
+        var file: File? = null
+        var job: Job? = null
+    }
+    private var uploadAttempt: UploadAttempt? = null
 
     /** Background alerts: on, the app stays connected while it is away and says when a program needs you. */
     val alerts: StateFlow<Boolean> = Alerts.enabled.also { it.value = store.alerts() }
@@ -761,15 +782,21 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         openingJob = null
         _opening.value = null
         _terminalEpoch.value += 1
+        displayedPane = null
         route.value = Route.Home
         val cleanup = queueTerminalCleanup(opening)
-        uploadJob?.cancel()
         clearUpload()
         return cleanup
     }
 
     private fun isCurrentTerminal(epoch: Long): Boolean =
         epoch == _terminalEpoch.value && route.value == Route.Term
+
+    private fun isCurrentTarget(epoch: Long, target: TerminalTarget?): Boolean {
+        if (!isCurrentTerminal(epoch) || target == null || _selectedHostId.value != target.hostId) return false
+        val pane = session?.state?.value?.let(::shownPane) ?: return false
+        return pane.first == target.sessionId && pane.second == target.blockId
+    }
 
     fun openSession(epoch: Long, id: String) {
         if (isCurrentTerminal(epoch)) host?.let { openSessionOn(it, id) }
@@ -821,6 +848,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
                 s.open()
                 if (selectedConnection === c && epoch == _terminalEpoch.value) {
                     publish(c, s.state.value)
+                    displayedPane = shownPane(s.state.value)
                     route.value = Route.Term
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
@@ -879,17 +907,15 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The shown pane's bytes for as long as the screen collects them; see [PocketSession.watchPane]. */
     /** Only the visible terminal collects a data stream; all other hosts keep their control links. */
-    fun watchPane(epoch: Long, blockId: String): Flow<TerminalFeed> {
+    fun watchPane(epoch: Long, target: TerminalTarget?, blockId: String): Flow<TerminalFeed> {
         val c = selectedConnection ?: return emptyFlow()
         val s = c.session ?: return emptyFlow()
-        if (!isCurrentTerminal(epoch)) return emptyFlow()
+        if (!isCurrentTarget(epoch, target) || target?.blockId != blockId) return emptyFlow()
         return channelFlow {
             foregroundState.collectLatest { visible ->
-                if (!visible || !isCurrentTerminal(epoch) || selectedConnection !== c ||
-                    s.state.value.view?.focusedBlock()?.id != blockId) return@collectLatest
+                if (!visible || !isCurrentTarget(epoch, target) || selectedConnection !== c) return@collectLatest
                 val job = terminalCoordinator.startStream stream@{
-                    if (!isCurrentTerminal(epoch) || selectedConnection !== c || !foreground ||
-                        s.state.value.view?.focusedBlock()?.id != blockId) return@stream
+                    if (!isCurrentTarget(epoch, target) || selectedConnection !== c || !foreground) return@stream
                     try {
                         s.watchPane(blockId).collect { send(it) }
                         channel.close()
@@ -1102,119 +1128,120 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
      * the cache is what is sent, so the picker's stream closing later cannot shorten the upload;
      * it is deleted once the pill is dismissed.
      */
-    fun attachUpload(epoch: Long, uri: Uri) {
-        if (!isCurrentTerminal(epoch)) return
+    fun attachUpload(epoch: Long, target: TerminalTarget?, uri: Uri) {
+        if (!isCurrentTarget(epoch, target) || target == null) return
         val s = session ?: return
         if (_upload.value?.running == true) return
-        // The pane on screen now is the one the file is for, even if staging or the picker outlives it.
-        val sessionId = _pocket.value.activeSessionId ?: return
-        val blockId = _pocket.value.view?.focusedBlock()?.id ?: return
-        val name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
-        uploadJob?.cancel()
-        // A failure or an earlier sent file is done with; its staged copy goes too.
         clearUpload()
+        val name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
+        val attempt = UploadAttempt(epoch, s, target, name)
+        uploadAttempt = attempt
         _upload.value = UploadStatus(name, UploadPhase.Preparing)
-        uploadJob = viewModelScope.launch {
-            val staged = try {
-                stageUpload(getApplication(), uri)
+        attempt.job = viewModelScope.launch {
+            try {
+                val staged = stageUpload(getApplication(), uri)
+                if (!isCurrentUpload(attempt)) {
+                    withContext(NonCancellable + Dispatchers.IO) { staged.file.delete() }
+                    return@launch
+                }
+                attempt.file = staged.file
+                attempt.name = staged.name
+                runUpload(attempt)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _upload.value = UploadStatus(name, UploadPhase.Failed, error = e.message ?: "Could not read this file")
-                return@launch
+                if (isCurrentUpload(attempt)) {
+                    _upload.value = UploadStatus(attempt.name, UploadPhase.Failed,
+                        error = e.message ?: "Could not read this file", retryable = attempt.file != null)
+                }
             }
-            if (!isCurrentTerminal(epoch) || session !== s) {
-                staged.file.delete()
-                return@launch
-            }
-            uploadFile = staged.file
-            runUpload(s, staged.file, staged.name, sessionId, blockId)
         }
     }
 
-    /** Sends again after a failure that did not reach the half-close; never after an uncertain one. */
-    fun retryUpload(epoch: Long) {
-        if (!isCurrentTerminal(epoch)) return
-        val s = session ?: return
-        val file = uploadFile ?: return
-        val name = _upload.value?.name ?: return
-        if (_upload.value?.phase != UploadPhase.Failed) return
-        if (_upload.value?.retryable != true) return
-        val sessionId = uploadSession ?: return
-        val blockId = uploadBlock ?: return
-        uploadJob = viewModelScope.launch { runUpload(s, file, name, sessionId, blockId) }
+    private fun isCurrentUpload(attempt: UploadAttempt): Boolean =
+        uploadAttempt === attempt && session === attempt.session && isCurrentTarget(attempt.epoch, attempt.target)
+
+    /** Sends again only to the original pane, and never after an uncertain half-close. */
+    fun retryUpload(epoch: Long, target: TerminalTarget?) {
+        if (!isCurrentTarget(epoch, target)) return
+        val old = uploadAttempt ?: return
+        if (!isCurrentUpload(old) || old.job?.isCompleted == false || old.file == null ||
+            _upload.value?.phase != UploadPhase.Failed || _upload.value?.retryable != true) return
+        val attempt = UploadAttempt(epoch, old.session, old.target, old.name)
+        attempt.file = old.file
+        old.file = null
+        uploadAttempt = attempt
+        _upload.value = UploadStatus(attempt.name, UploadPhase.Preparing)
+        attempt.job = viewModelScope.launch { runUpload(attempt) }
     }
 
-    /** Stops the upload. Past the half-close Rex may already have the file, so that is unsure. */
-    fun cancelUpload(epoch: Long) {
-        if (!isCurrentTerminal(epoch)) return
+    /** Cancel the captured attempt; late progress or failure must not write into a replacement. */
+    fun cancelUpload(epoch: Long, target: TerminalTarget?) {
+        if (!isCurrentTarget(epoch, target)) return
         val current = _upload.value ?: return
-        if (!current.running) {
+        if (current.running && current.phase == UploadPhase.Finishing) {
             clearUpload()
-            return
-        }
-        uploadJob?.cancel()
-        uploadJob = null
-        if (current.phase == UploadPhase.Finishing) {
-            _upload.value = current.copy(phase = UploadPhase.Uncertain)
+            _upload.value = current.copy(phase = UploadPhase.Uncertain, retryable = false)
         } else {
             clearUpload()
         }
     }
 
-    fun dismissUpload(epoch: Long) {
-        if (!isCurrentTerminal(epoch)) return
-        if (_upload.value?.running == true) cancelUpload(epoch) else clearUpload()
+    fun dismissUpload(epoch: Long, target: TerminalTarget?) {
+        if (!isCurrentTarget(epoch, target)) return
+        if (_upload.value?.running == true) cancelUpload(epoch, target) else clearUpload()
     }
 
-    private suspend fun runUpload(
-        s: PocketSession,
-        file: File,
-        name: String,
-        sessionId: String,
-        blockId: String,
-    ) {
-        uploadSession = sessionId
-        uploadBlock = blockId
-        _upload.value = UploadStatus(name, UploadPhase.Preparing)
+    private suspend fun runUpload(attempt: UploadAttempt) {
+        val file = attempt.file ?: return
+        if (!isCurrentUpload(attempt)) return
+        _upload.value = UploadStatus(attempt.name, UploadPhase.Preparing)
         try {
-            s.upload(file, name, sessionId, blockId).collect { progress ->
-                _upload.value = UploadStatus(name, progress.phase, progress.sent, progress.total, progress.error, retryable = true)
+            val target = attempt.target
+            attempt.session.upload(file, attempt.name, target.sessionId, target.blockId).collect { progress ->
+                if (!isCurrentUpload(attempt)) return@collect
+                _upload.value = UploadStatus(attempt.name, progress.phase, progress.sent, progress.total,
+                    progress.error, retryable = progress.phase == UploadPhase.Failed)
                 if (progress.phase == UploadPhase.Done) {
                     delay(UPLOAD_DONE_MS)
-                    if (_upload.value?.phase == UploadPhase.Done) clearUpload()
+                    if (isCurrentUpload(attempt) && _upload.value?.phase == UploadPhase.Done) clearUpload()
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            _upload.value = UploadStatus(name, UploadPhase.Failed, error = e.message ?: "Upload failed", retryable = uploadFile != null)
+            if (isCurrentUpload(attempt)) {
+                // An unexpected transport exception does not prove the server rejected the upload.
+                _upload.value = UploadStatus(attempt.name, UploadPhase.Uncertain,
+                    error = e.message ?: "Upload outcome unknown", retryable = false)
+            }
         }
     }
 
     private fun clearUpload() {
-        val file = uploadFile
-        uploadFile = null
-        uploadJob = null
-        uploadSession = null
-        uploadBlock = null
+        val old = uploadAttempt
+        uploadAttempt = null
         _upload.value = null
-        if (file != null) teardown.launch(Dispatchers.IO) { file.delete() }
+        if (old != null) {
+            old.job?.cancel()
+            teardown.launch {
+                old.job?.join()
+                old.file?.delete()
+            }
+        }
     }
 
-    fun act(epoch: Long, block: suspend PocketSession.() -> Unit) {
-        if (!isCurrentTerminal(epoch) || !foreground) return
+    fun act(epoch: Long, target: TerminalTarget?, block: suspend PocketSession.() -> Unit) {
+        if (!isCurrentTarget(epoch, target) || !foreground) return
         val s = session ?: return
-        val target = shownPane(s.state.value)
         terminalCoordinator.launchAction action@{
-            if (!isCurrentTerminal(epoch) || session !== s || !foreground ||
-                shownPane(s.state.value) != target) return@action
+            if (!isCurrentTarget(epoch, target) || session !== s || !foreground) return@action
             try {
                 s.block()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                s.note(e.toProblem())
+                if (isCurrentTarget(epoch, target)) s.note(e.toProblem())
             }
         }
     }

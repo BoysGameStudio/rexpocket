@@ -159,7 +159,12 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
                 // Bind callbacks and Compose state to this terminal, not a mutable selected host.
                 val epoch = terminalEpoch
                 val terminalHostId = selectedHostId
-                key(epoch) { TermScreen(
+                val target = terminalHostId?.let { id ->
+                    pocket.view?.let { view ->
+                        view.focusedBlock()?.let { TerminalTarget(id, view.sessionId, it.id) }
+                    }
+                }
+                key(epoch, target?.hostId, target?.sessionId, target?.blockId) { TermScreen(
                     embedded = embedded,
                     keyBarWithKeyboard = keyBar,
                     keyBarShift = keyBarShift,
@@ -170,15 +175,15 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
                     onFont = model::setFont,
                     onBack = { model.showHome(epoch) },
                     onOpenSession = { model.openSession(epoch, it) },
-                    watchPane = { model.watchPane(epoch, it) },
+                    watchPane = { model.watchPane(epoch, target, it) },
                     onRetry = { terminalHostId?.let(model::retryNow) },
                     onDismissNotice = { model.dismissNotice(epoch, it) },
-                    onAct = { model.act(epoch, it) },
+                    onAct = { model.act(epoch, target, it) },
                     upload = upload,
-                    onAttach = { model.attachUpload(epoch, it) },
-                    onCancelUpload = { model.cancelUpload(epoch) },
-                    onDismissUpload = { model.dismissUpload(epoch) },
-                    onRetryUpload = { model.retryUpload(epoch) },
+                    onAttach = { model.attachUpload(epoch, target, it) },
+                    onCancelUpload = { model.cancelUpload(epoch, target) },
+                    onDismissUpload = { model.dismissUpload(epoch, target) },
+                    onRetryUpload = { model.retryUpload(epoch, target) },
                 ) }
             }
             when (layoutFor(window, hasHosts = hosts.isNotEmpty(), terminalOpen = route == Route.Term)) {
