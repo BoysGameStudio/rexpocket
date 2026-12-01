@@ -18,6 +18,9 @@ val localProperties = Properties().apply {
 fun signingSetting(name: String): String? =
     providers.gradleProperty(name).orNull ?: System.getenv(name) ?: localProperties.getProperty(name)
 
+// Preview builds must never replace the upstream-signed application.
+val multiHostPreview = providers.gradleProperty("multiHostPreview").orNull == "true"
+
 android {
     namespace = "me.leaver.rexpocket"
     compileSdk = 36
@@ -29,6 +32,8 @@ android {
         targetSdk = 35
         versionCode = 36
         versionName = "0.1.11"
+        manifestPlaceholders["appLabel"] = "@string/app_name"
+        buildConfigField("boolean", "SELF_UPDATE", "true")
 
         // The tailnet and Ghostty libraries are built for arm64 only, so the APK must not claim the other ABIs either.
         ndk.abiFilters += "arm64-v8a"
@@ -46,6 +51,14 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (multiHostPreview) {
+                applicationIdSuffix = ".multihostpreview"
+                versionNameSuffix = "-multi-host-preview"
+                manifestPlaceholders["appLabel"] = "RexPocket Multi-host"
+                buildConfigField("boolean", "SELF_UPDATE", "false")
+            }
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")

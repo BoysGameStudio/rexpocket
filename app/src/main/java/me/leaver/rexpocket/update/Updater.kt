@@ -104,6 +104,7 @@ class Updater(context: Context) {
      * so starting the app often does not hammer the feed; the settings row always asks.
      */
     suspend fun check(force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!BuildConfig.SELF_UPDATE) return@withContext
         val running = current
         if (running == null) {
             Diagnostics.event(TAG, "running version is not a version: ${BuildConfig.VERSION_NAME}")
@@ -142,6 +143,7 @@ class Updater(context: Context) {
 
     /** Downloads the release the last check offered; the settings row and the prompt both call it. */
     suspend fun download() = withContext(Dispatchers.IO) {
+        if (!BuildConfig.SELF_UPDATE) return@withContext
         val release = offered ?: return@withContext
         if (_state.value is UpdateState.Downloading || _state.value is UpdateState.Ready) return@withContext
         val apk = release.apk ?: return@withContext
@@ -150,6 +152,7 @@ class Updater(context: Context) {
 
     /** Opens the system installer on the downloaded APK, asking for the permission it needs first. */
     fun install(): InstallResult {
+        if (!BuildConfig.SELF_UPDATE) return InstallResult.Nothing
         val ready = _state.value as? UpdateState.Ready ?: return InstallResult.Nothing
         if (!app.packageManager.canRequestPackageInstalls()) {
             val setting = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${app.packageName}"))

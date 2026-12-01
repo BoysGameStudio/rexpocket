@@ -92,14 +92,22 @@ jobs:
                   print(f"Verified {dependency['name']}: {dependency['hash']}")
           PY
 
-      - name: Test and assemble the Android client
-        run: ./gradlew --no-daemon --console=plain --max-workers=2 :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Test and assemble the isolated Android preview
+        run: ./gradlew --no-daemon --console=plain --max-workers=2 -PmultiHostPreview=true :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 
-      - name: Upload debug APK
+      - name: Verify the preview cannot replace the official app
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/36.1.0/aapt2" dump badging "$apk" > "$RUNNER_TEMP/multi-host-apk-metadata.txt"
+          grep -F "package: name='me.leaver.rexpocket.multihostpreview'" "$RUNNER_TEMP/multi-host-apk-metadata.txt"
+          "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify --print-certs "$apk"
+          cp "$apk" RexPocket-MultiHost-Preview.apk
+
+      - name: Upload isolated preview APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rexpocket-multi-host-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: rexpocket-multi-host-preview
+          path: RexPocket-MultiHost-Preview.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -112,5 +120,6 @@ jobs:
             core/build/test-results/test/
             app/build/test-results/testDebugUnitTest/
             app/build/reports/lint-results-debug.*
+            ${{ runner.temp }}/multi-host-apk-metadata.txt
           if-no-files-found: ignore
           retention-days: 14

@@ -53,3 +53,17 @@ The existing foreground-service lifetime, notification permission and server
 event contract still apply. This is not a promise of monitoring after Android
 kills the process. The normal debug APK uses a debug signing key and may not
 install over an official signed APK.
+
+## Install the isolated Android preview
+
+CI builds with `-PmultiHostPreview=true` and verifies the application ID is
+`me.leaver.rexpocket.multihostpreview`. Install `RexPocket-MultiHost-Preview.apk`
+with `adb install -r RexPocket-MultiHost-Preview.apk`. The app is labeled
+RexPocket Multi-host. It is separate from the official package, and has its own
+host settings, SSH credentials and Tailscale registration. The upstream updater
+is disabled for this preview. The source baseline remains 0.1.11; its version
+code does not need to exceed the official package's because the application IDs
+differ. Do not uninstall the official app to install the preview. CI uses a debug
+signing key, which may change between runners; updating an already installed
+preview requires the same certificate (or reinstalling only that preview after
+saving its configuration). This does not alter official release versioning.
