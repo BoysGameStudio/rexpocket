@@ -488,7 +488,9 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         // The pane goes back to the desktop's size; viewModelScope is already cancelled here.
         connections.keys.forEach(::stopConnection)
         val closing = connections.pendingTeardowns()
-        teardown.launch {
+        val predecessor = activityTeardown
+        activityTeardown = teardown.launch {
+            predecessor?.join()
             closing.forEach { it.join() }
             tailnetMutex.withLock { tailscaleBox.stop() }
         }
@@ -544,6 +546,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun ensureTailnet(settings: TailscaleSettings): Int = tailnetMutex.withLock {
+        activityTeardown?.join()
         if (tailscale.value != settings || settings.mode != TailscaleMode.BuiltIn || !settings.enabled) {
             throw CancellationException("Tailnet settings changed")
         }
@@ -641,6 +644,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         Diagnostics.event(CONN_TAG, "connect ${endpoint.label()} tailnet=${settings.mode} ssh=${target.viaSsh}")
         publish(c, PocketState(phase = Phase.Connecting, endpointLabel = endpoint.label(), sessions = cached))
         c.connectJob = viewModelScope.launch {
+            activityTeardown?.join()
             if (!connections.awaitPriorTeardown(c)) return@launch
             // A host on the phone's own network (or routed through an external Tailscale app) is
             // dialed directly, and the built-in node stays as it is.
@@ -1352,6 +1356,10 @@ private fun SavedHost.endpoint(): Endpoint = Endpoint(host, port, plaintext, ssh
  * round trip with a time limit, so nothing here outlives the process by more than that.
  */
 private val teardown = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+// Written and read by Activity ViewModels on Main. A new Activity may be opened while
+// the old Activity's non-cancellable socket and embedded tailnet cleanup is still running.
+private var activityTeardown: Job? = null
 
 /** How long after a connection goes live the path is measured: Tailscale needs a moment to go direct. */
 private const val PATH_SETTLE_MS = 3_000L

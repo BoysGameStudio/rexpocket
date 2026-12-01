@@ -951,7 +951,14 @@ class PocketSession(
                         }
                     }
                 }
-                val snapshotSequence = structure.withLock { bootstrap(client) }
+                val snapshotSequence = try {
+                    structure.withLock { bootstrap(client) }
+                } catch (e: Exception) {
+                    // The server may have partially established attachments before failing.
+                    // The bootstrap contract requires a fresh client, not a resumed one.
+                    abandonControl(client)
+                    throw e
+                }
                 synchronized(resumeLock) {
                     if (abandonedClient === client) throw ConnectionDroppedException("Client retired during bootstrap", null)
                     attached.value = true
@@ -1739,6 +1746,11 @@ class PocketSession(
             requireCurrent(client)
             return reply
         } catch (e: RexCallException) {
+            // A server-side script can fail after partially executing its actions.
+            // Treat its timeout/error as uncertain, just like a lost reply.
+            if (method == "client.key" || e.code == "timeout" || e.code == "internal") {
+                abandonControl(client)
+            }
             throw e
         } catch (e: Exception) {
             abandonControl(client)

@@ -117,6 +117,23 @@ class CloseOwnedPaneTest {
     }
 
     @Test
+    fun failedBootstrapNeverResumesPartiallyInitializedClient() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, failFirstBootstrap = true).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(8_000) { session.awaitReady() }
+                assertEquals(listOf("", ""), rex.helloTokens.take(2))
+                assertEquals(Phase.Live, session.state.value.phase)
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun attachUsesItsSnapshotWatermarkAndRefreshesNewerLayoutEvents() = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, sequencedAttachEvents = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -619,6 +636,7 @@ private class FakeRexForClose(
     private val sequencedAttachEvents: Boolean = false,
     private val holdViewForSession: String? = null,
     private val holdLayoutReply: Boolean = false,
+    private val failFirstBootstrap: Boolean = false,
 ) : AutoCloseable {
     private val server = MockWebServer()
     private val sessionOrder = CopyOnWriteArrayList(initialSessions.keys)
@@ -631,6 +649,7 @@ private class FakeRexForClose(
     private val dataSockets = CopyOnWriteArrayList<WebSocket>()
     private val controlSockets = CopyOnWriteArrayList<WebSocket>()
     val controlConnectionCount = AtomicInteger()
+    private val bootstrapCalls = AtomicInteger()
     val helloTokens = CopyOnWriteArrayList<String>()
     private val heldProcessReply = CompletableDeferred<() -> Unit>()
     private val remainingTransientDisowns = AtomicInteger(transientDisownErrors)
@@ -731,6 +750,10 @@ private class FakeRexForClose(
                 if (holdFirstWrite && writeCalls.size == 1) heldWriteReply.complete(answer) else answer()
             }
             "session.bootstrap" -> {
+                if (bootstrapCalls.incrementAndGet() == 1 && failFirstBootstrap) {
+                    webSocket.send(error(id, "internal", 500, "partial bootstrap"))
+                    return
+                }
                 val sessions = JSONArray()
                 for (sid in sessionOrder) {
                     if (sid !in destroyedSessions) {
