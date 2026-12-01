@@ -117,6 +117,36 @@ class CloseOwnedPaneTest {
     }
 
     @Test
+    fun desktopTakeoverRemovesPhoneClaimBeforeTerminalRetires() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                val watch = scope.launch { session.watchPane("block:1").collect { } }
+                withTimeout(5_000) {
+                    while (!session.state.value.owning || rex.ownerOf("block:1") != "client:test") delay(20)
+                }
+                rex.takeAsDesktop("block:1")
+                withTimeout(8_000) {
+                    session.state.first { it.released && "block:1" in rex.disownCalls }
+                }
+                assertEquals("client:desktop", rex.ownerOf("block:1"))
+                watch.cancelAndJoin()
+                session.deactivateTerminal()
+                rex.releaseDesktop("block:1")
+                assertNull("retired phone must not regain queued ownership", rex.ownerOf("block:1"))
+                assertEquals(Phase.Live, session.state.value.phase)
+                assertEquals(1, rex.controlConnectionCount.get())
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun scriptedKeyRetirementReleasesClaimsInOtherSessionsWithoutClosingControl() = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, scriptClaimsSession = "session:2",
             initialSessions = linkedMapOf("session:1" to listOf("block:1"),
@@ -134,6 +164,9 @@ class CloseOwnedPaneTest {
                 assertFalse("session:1" in rex.detachedSessions)
                 assertEquals(Phase.Live, session.state.value.phase)
                 assertEquals(1, rex.controlConnectionCount.get())
+                // Complete the initial snapshot before emitting a delta; the fake's initial
+                // status response intentionally does not retain this later report.
+                withTimeout(5_000) { session.state.first { "block:2" in it.statusKnown } }
                 rex.reportProgramStatus("session:2", "block:2", "blocked")
                 withTimeout(5_000) {
                     session.state.first { it.blockStatus["block:2"]?.state == "blocked" }
@@ -758,6 +791,7 @@ private class FakeRexForClose(
         for ((sid, blocks) in initialSessions) put(sid, CopyOnWriteArrayList(blocks))
     }
     private val owners = ConcurrentHashMap<String, String>()
+    private val phoneClaims: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val labels = ConcurrentHashMap<String, String>()
     private val revision = AtomicLong(1)
     private val dataSockets = CopyOnWriteArrayList<WebSocket>()
@@ -788,6 +822,16 @@ private class FakeRexForClose(
         get() = Endpoint(server.hostName, server.port, plaintext = true)
 
     fun ownerOf(blockId: String): String? = owners[blockId]
+
+    fun takeAsDesktop(blockId: String) {
+        owners[blockId] = "client:desktop"
+    }
+
+    fun releaseDesktop(blockId: String) {
+        if (owners.remove(blockId, "client:desktop") && blockId in phoneClaims) {
+            owners[blockId] = "client:test"
+        }
+    }
 
     fun hasOpenDataStream(): Boolean = dataSockets.isNotEmpty()
 
@@ -1030,6 +1074,7 @@ private class FakeRexForClose(
                         webSocket.send(error(id, "bad_request", 400, "block $blockId is not in the session"))
                         return
                     }
+                    phoneClaims += blockId
                     owners[blockId] = "client:test"
                 }
                 webSocket.send(response(id, JSONObject()))
@@ -1053,7 +1098,8 @@ private class FakeRexForClose(
                         webSocket.send(error(id, "bad_request", 400, "block $blockId is not in the session"))
                         return
                     }
-                    owners.remove(blockId)
+                    phoneClaims -= blockId
+                    owners.remove(blockId, "client:test")
                 }
                 webSocket.send(response(id, JSONObject()))
             }

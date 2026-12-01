@@ -114,6 +114,8 @@ class PocketSession(
     private var ownedBlock: String? = null
     // A recorded claim is not necessarily acknowledged by Rex.
     private var claimConfirmed = false
+    // Ownership probes run outside the ownership lock. A late probe cannot undo a newer take.
+    private val claimEpoch = java.util.concurrent.atomic.AtomicLong()
     /** The client this phone was when it took [ownedBlock]: each control connection is a new one. */
     @Volatile private var ownerClient: String? = null
     /** Session [ownedBlock] lives in; it can differ from the active one right after a switch. */
@@ -469,6 +471,7 @@ class PocketSession(
         } == true
 
     private fun clearTrackedClaim() {
+        claimEpoch.incrementAndGet()
         ownedBlock = null
         ownedSession = null
         ownerClient = null
@@ -734,12 +737,7 @@ class PocketSession(
         // Its blocks are gone with it; never clear a claim belonging to another session.
         ownership.withLock {
             possibleImplicitClaims -= sid
-            if (ownedSession == sid) {
-                ownedBlock = null
-                ownedSession = null
-                ownerClient = null
-                claimConfirmed = false
-            }
+            if (ownedSession == sid) clearTrackedClaim()
         }
         val next = _state.value.activeSessionId
         if (next != null) openSession(next)
@@ -1159,12 +1157,7 @@ class PocketSession(
                 val closed = payload.optNullableString("block_id") ?: event.optNullableString("block_id")
                 if (closed != null) {
                     ownership.withLock {
-                        if (ownedBlock == closed && ownedSession == sid) {
-                            ownedBlock = null
-                            ownedSession = null
-                            ownerClient = null
-                            claimConfirmed = false
-                        }
+                        if (ownedBlock == closed && ownedSession == sid) clearTrackedClaim()
                     }
                     releasedBlocks -= closed
                 }
@@ -1541,7 +1534,8 @@ class PocketSession(
             markReleased()
             return
         }
-        val client = clientRef.get() ?: throw NotReadyException("Not connected yet")
+        val client = liveClient()
+        if (state.value.activeSessionId != sid) throw NotReadyException("Terminal session changed")
         if (ownedBlock != block || ownedSession != sid) {
             releaseAllClaims(client, keepSession = sid)
         }
@@ -1550,6 +1544,7 @@ class PocketSession(
         }
         // Record the claim before dispatch. A timeout or cancellation cannot prove that Rex did
         // not process own_block; retirement must still attempt to disown this exact pane.
+        claimEpoch.incrementAndGet()
         ownedBlock = block
         ownedSession = sid
         ownerClient = client.welcome?.clientId
@@ -1567,6 +1562,7 @@ class PocketSession(
             return
         }
         claimConfirmed = true
+        claimEpoch.incrementAndGet()
         lastResize = null
         markOwned()
     }
@@ -1622,70 +1618,95 @@ class PocketSession(
      * resize that left the program's prompt half drawn. The phone then shows the desktop's screen,
      * like a released pane, and Take over asks for it again.
      */
+    private data class OwnerProbe(
+        val client: RexClient,
+        val epoch: Long,
+        val hadIt: Boolean,
+        val ownedBy: String?,
+    )
+
+    private fun probeStillCurrent(probe: OwnerProbe, sid: String, block: String): Boolean =
+        clientRef.get() === probe.client && claimEpoch.get() == probe.epoch &&
+            attached.value && state.value.phase == Phase.Live && state.value.activeSessionId == sid &&
+            state.value.view?.takeIf { it.sessionId == sid }?.allBlocks()?.any { it.id == block } == true &&
+            block !in releasedBlocks
+
     private suspend fun ownershipLoop(sid: String, blockId: String) {
         var wait = 0L
         while (true) {
-            // Nothing to keep while nobody is looking; this asks Rex a question every few seconds.
             active.first { it }
-            // The owner of a terminal is asked of the terminal itself: the view of a session does not
-            // always follow an owner change, and a stale answer here means a pane that stays clipped.
-            // A released pane is the desktop's on purpose; the loop still watches, so the button
-            // can say who holds it, but it never takes it back on its own.
             if (blockId in releasedBlocks) {
-                if (_state.value.owning || !_state.value.released) markReleased()
+                if (state.value.activeSessionId == sid && state.value.view?.focusedBlock()?.id == blockId) {
+                    if (state.value.owning || !state.value.released) markReleased()
+                }
                 delay(OWNERSHIP_CHECK_MS)
                 continue
             }
-            val mine = _state.value.clientId
-            // Only a pane this connection took can be taken from it. A new connection is a new
-            // client to Rex, which owns nothing yet: the pane it finds held by the client this phone
-            // was before is taken again, not handed to "the desktop".
-            val hadIt = _state.value.owning
-            val ownedBy = ownerClient
-            val owner = ownerOnServer(sid, blockId)
-            if (owner != null && mine != null) {
-                val owning = owner == Owner.Client(mine)
-                if (_state.value.owning != owning) _state.update { it.copy(owning = owning) }
+            val probe = ownership.withLock {
+                val client = clientRef.get()
+                if (client == null || !attached.value || state.value.phase != Phase.Live ||
+                    state.value.activeSessionId != sid) null
+                else OwnerProbe(client, claimEpoch.get(), state.value.owning, ownerClient)
             }
-            if (owner == null || mine == null || owner == Owner.Client(mine)) {
-                wait = 0L
-            } else if (owner is Owner.Client && hadIt && ownedBy == mine) {
-                trace("pane $blockId: taken by ${owner.id}; leaving it there")
-                yieldToDesktop(blockId)
-            } else {
-                trace("pane $blockId: held by $owner (had=$hadIt by=$ownedBy, now $mine); taking it")
+            if (probe == null) {
+                delay(OWNERSHIP_CHECK_MS)
+                continue
+            }
+            val mine = probe.client.welcome?.clientId
+            val owner = ownerOnServer(sid, blockId)
+            val take = ownership.withLock {
+                if (!probeStillCurrent(probe, sid, blockId)) return@withLock false
+                if (owner != null && mine != null) {
+                    val owning = owner == Owner.Client(mine)
+                    if (state.value.owning != owning) _state.update { it.copy(owning = owning) }
+                }
+                when {
+                    owner == null || mine == null || owner == Owner.Client(mine) -> {
+                        wait = 0L
+                        false
+                    }
+                    owner is Owner.Client && probe.hadIt && probe.ownedBy == mine -> {
+                        // Losing current ownership does NOT remove our queued claim on Rex.
+                        // Actually disown it; otherwise the phone can regain it after navigation.
+                        trace("pane $blockId: taken by ${owner.id}; relinquishing claim")
+                        releasedBlocks.add(blockId)
+                        if (ownedBlock == blockId && ownedSession == sid) releaseTrackedClaim(probe.client)
+                        markReleased()
+                        wait = 0L
+                        false
+                    }
+                    else -> true
+                }
+            }
+            if (take) {
                 delay(wait)
                 wait = if (wait == 0L) FIRST_TAKE_BACK_MS else (wait * 2).coerceAtMost(TAKE_BACK_MAX_MS)
-                if (blockId !in releasedBlocks) runCatching { takePane(sid, blockId) }
+                try {
+                    ownership.withLock {
+                        if (probeStillCurrent(probe, sid, blockId)) takePaneLocked(sid, blockId)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    trace("pane $blockId: take retry failed: ${e.message}")
+                }
             }
             delay(OWNERSHIP_CHECK_MS)
         }
     }
 
-    /** The desktop took [blockId] from this phone: it stays there until the phone asks for it. */
-    private suspend fun yieldToDesktop(blockId: String) {
-        ownership.withLock {
-            releasedBlocks.add(blockId)
-            if (ownedBlock == blockId) {
-                ownedBlock = null
-                ownedSession = null
-                ownerClient = null
-                claimConfirmed = false
-            }
-            lastResize = null
-            markReleased()
+    /** The terminal's authoritative owner, or null if its control link could not be queried. */
+    private suspend fun ownerOnServer(sid: String, blockId: String): Owner? {
+        return try {
+            val owner = rpc("com.superlogical.terminal.size",
+                JSONObject().put("session_id", sid).put("block_id", blockId)).optNullableString("owner")
+            if (owner == null) Owner.Nobody else Owner.Client(owner)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
         }
     }
-
-    /**
-     * Who Rex says owns [blockId]: [Owner.Nobody] for a pane no client holds, which is what our own
-     * old connection leaves behind once Rex lets it go; null when the terminal could not be asked.
-     */
-    private suspend fun ownerOnServer(sid: String, blockId: String): Owner? = runCatching {
-        val owner = rpc("com.superlogical.terminal.size", JSONObject().put("session_id", sid).put("block_id", blockId))
-            .optNullableString("owner")
-        if (owner == null) Owner.Nobody else Owner.Client(owner)
-    }.getOrNull()
 
     private sealed interface Owner {
         data object Nobody : Owner
@@ -1867,8 +1888,10 @@ class PocketSession(
         _state.value.activeSessionId ?: throw NotReadyException("No open session")
 
     private fun requireBlock(): Pair<String, String> {
-        val sid = requireSession()
-        val block = _state.value.view?.focusedBlock()?.id ?: throw NotReadyException("No terminal in this window")
+        val st = state.value
+        val sid = st.activeSessionId ?: throw NotReadyException("No open session")
+        val block = st.view?.takeIf { it.sessionId == sid }?.focusedBlock()?.id
+            ?: throw NotReadyException("No terminal in this window")
         return sid to block
     }
 
