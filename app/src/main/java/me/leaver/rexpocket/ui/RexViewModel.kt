@@ -12,7 +12,6 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import me.leaver.rexpocket.core.Endpoint
-import me.leaver.rexpocket.core.AttentionLedger
 import me.leaver.rexpocket.core.FileUpload
 import me.leaver.rexpocket.core.UploadPhase
 import me.leaver.rexpocket.R
@@ -63,7 +62,6 @@ import me.leaver.rexpocket.update.InstallResult
 import me.leaver.rexpocket.update.UpdateState
 import me.leaver.rexpocket.update.Updater
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -74,6 +72,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.combine
@@ -155,7 +155,13 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         if (!usesBuiltInTailscale(c.target)) return
         c.pathJob?.cancel()
         c.pathJob = viewModelScope.launch {
-            val path = withContext(Dispatchers.IO) { tailscaleBox.probePath(c.target.host) }
+            val path = try {
+                withContext(Dispatchers.IO) { tailscaleBox.probePath(c.target.host) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                TailnetPath.Unreachable(e.message ?: "Path probe failed")
+            }
             if (!connections.publishPath(c, path)) return@launch
             Diagnostics.event(CONN_TAG, "tailnet path to ${c.target.host}: $path")
         }
@@ -183,9 +189,14 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         if (!foreground || !Alerts.enabled.value) return
         val label = connections.values.joinToString(", ") { it.target.label }
         if (label == watchLabel) return
-        watchLabel = label
-        if (label.isEmpty()) Alerts.unwatch(getApplication())
-        else Alerts.watch(getApplication(), label)
+        try {
+            if (label.isEmpty()) Alerts.unwatch(getApplication())
+            else Alerts.watch(getApplication(), label)
+            watchLabel = label
+        } catch (e: Exception) {
+            watchLabel = null
+            Diagnostics.event(CONN_TAG, "watch service start failed: ${e.message}")
+        }
     }
 
     private val route = MutableStateFlow<Route>(Route.Home)
@@ -348,6 +359,8 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     val keyBarAlt = MutableStateFlow(store.keyBarAlt())
     private var foreground = true
     private var tailnetJob: Job? = null
+    private val tailnetMutex = Mutex()
+    private var networkJob: Job? = null
     private val _tailnetError = MutableStateFlow<String?>(null)
     val tailnetError: StateFlow<String?> = _tailnetError
 
@@ -357,7 +370,15 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Wi-Fi to mobile data and back: redial at once instead of waiting for the old socket to die. */
     private val network = NetworkWatcher(app) {
-        viewModelScope.launch { connections.values.forEach { it.session?.reconnectNow() } }
+        viewModelScope.launch {
+            networkJob?.cancel()
+            networkJob = viewModelScope.launch {
+                for ((index, c) in connections.values.withIndex()) {
+                    if (index > 0) delay(150)
+                    if (connections.isCurrent(c)) c.session?.reconnectNow()
+                }
+            }
+        }
     }.also { it.start() }
 
     init {
@@ -463,7 +484,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         val closing = connections.pendingTeardowns()
         teardown.launch {
             closing.forEach { it.join() }
-            tailscaleBox.stop()
+            tailnetMutex.withLock { tailscaleBox.stop() }
         }
         super.onCleared()
     }
@@ -497,8 +518,8 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         tailscale.value = store.tailscale()
         tailnetJob?.cancel()
         _tailnetError.value = null
-        tailscaleBox.stopAsync()
         if (previous.mode != TailscaleMode.External) reconnectTailnetHosts()
+        stopTailnet(tailscale.value)
     }
 
     /** Brings the node up for [settings]; the login it already has makes this a plain restart. */
@@ -506,9 +527,34 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         tailnetJob?.cancel()
         _tailnetError.value = null
         tailnetJob = viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                runCatching { tailscaleBox.start(TailscaleConfig(authKey = "", hostname = settings.hostname)) }
-                    .onFailure { _tailnetError.value = it.message ?: "Tailscale could not start" }
+            try {
+                ensureTailnet(settings)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (tailscale.value == settings) _tailnetError.value = e.message ?: "Tailscale could not start"
+            }
+        }
+    }
+
+    private suspend fun ensureTailnet(settings: TailscaleSettings): Int = tailnetMutex.withLock {
+        if (tailscale.value != settings || settings.mode != TailscaleMode.BuiltIn || !settings.enabled) {
+            throw CancellationException("Tailnet settings changed")
+        }
+        val port = withContext(Dispatchers.IO) {
+            tailscaleBox.start(TailscaleConfig(authKey = "", hostname = settings.hostname))
+        }
+        if (tailscale.value != settings) throw CancellationException("Tailnet settings changed")
+        port
+    }
+
+    private fun stopTailnet(settings: TailscaleSettings) {
+        tailnetJob?.cancel()
+        val closing = connections.pendingTeardowns()
+        tailnetJob = viewModelScope.launch {
+            closing.forEach { it.join() }
+            tailnetMutex.withLock {
+                if (tailscale.value == settings) withContext(Dispatchers.IO) { tailscaleBox.stop() }
             }
         }
     }
@@ -521,8 +567,8 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         tailscale.value = store.tailscale()
         tailnetJob?.cancel()
         _tailnetError.value = null
-        tailscaleBox.stopAsync()
         reconnectTailnetHosts()
+        stopTailnet(tailscale.value)
     }
 
     private fun reconnectTailnetHosts() {
@@ -596,9 +642,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
             // itself is what goes through it. Joining the tailnet takes a moment on the first connect.
             val socksPort = if (useBuiltInTailscale) {
                 val port = try {
-                    withContext(Dispatchers.IO) {
-                        tailscaleBox.start(TailscaleConfig(authKey = "", hostname = settings.hostname))
-                    }
+                    ensureTailnet(settings)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
