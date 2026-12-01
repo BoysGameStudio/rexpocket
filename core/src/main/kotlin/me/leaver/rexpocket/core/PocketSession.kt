@@ -342,11 +342,16 @@ class PocketSession(
      */
     suspend fun stop() {
         val job = runner
-        runner = null
         releasedBlocks.clear()
         job?.cancel()
-        // Clearing clientRef first would skip the disown, so the join comes first.
-        if (job != null) withTimeoutOrNull(4_000) { job.join() }
+        // A caller may be about to close the transport or replace this host. An elapsed
+        // cleanup budget is not proof the old runner has stopped. Abort its control socket
+        // to wake pending RPCs, then join the runner before allowing transport disposal.
+        if (job != null && withTimeoutOrNull(4_000) { job.join(); true } != true) {
+            abandonControl(clientRef.get())
+            job.join()
+        }
+        if (runner === job) runner = null
         clientRef.getAndSet(null)?.close()
         _state.update { it.copy(phase = Phase.Idle, resumed = false) }
     }
@@ -498,7 +503,10 @@ class PocketSession(
      */
     suspend fun openSession(sessionId: String, rememberedBlock: String? = null, windowId: String? = null) {
         val client = liveClient()
-        if (ownedSession != sessionId) disownQuietly()
+        ownership.withLock {
+            requireCurrent(client)
+            if (ownedSession != sessionId) releaseAllClaims(client)
+        }
         structure.withLock {
             requireCurrent(client)
             val reply = mutationCall(client, "session.attach", JSONObject().put("session_id", sessionId))
@@ -1009,9 +1017,8 @@ class PocketSession(
     }
 
     /**
-     * Fetches the views of [ids], so the home can name their tabs before they are opened. They are
-     * asked for together and after the connection is live: one at a time in front of it, a tailnet
-     * with a second of round trip held the whole app at *Connecting* for a second per session.
+     * Fetches the views of [ids], so the home can name their tabs before they are opened.
+     * Runs after the connection becomes live; different hosts load independently.
      * session.view neither attaches nor moves the desktop's focus.
      */
     private suspend fun loadSessionViews(ids: List<String>, skip: String? = null) {
@@ -1329,7 +1336,7 @@ class PocketSession(
                     // ticket and a pane call need, and a refusal here costs the stream its whole
                     // retry cycle - the wait a pane used to sit through after the app came back.
                     attached.first { it }
-                    launch {
+                    val ownerJob = launch {
                         // A pane is taken on sight, unless the user handed this one back: then it
                         // stays the desktop's until they ask for it again - every time it is shown.
                         if (blockId in releasedBlocks) {
@@ -1346,6 +1353,7 @@ class PocketSession(
                     try {
                         stream.feeds().collect { emit(it) }
                     } finally {
+                        ownerJob.cancel()
                         streams -= stream
                         stream.close()
                     }

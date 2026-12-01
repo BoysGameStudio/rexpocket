@@ -972,7 +972,8 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     fun watchPane(epoch: Long, target: TerminalTarget?, blockId: String): Flow<TerminalFeed> {
         val c = selectedConnection ?: return emptyFlow()
         val s = c.session ?: return emptyFlow()
-        if (!isCurrentTerminal(epoch) || target?.hostId != c.target.id || target.blockId != blockId) return emptyFlow()
+        if (!isCurrentTerminal(epoch) || target == null || target.hostId != c.target.id ||
+            target.blockId != blockId) return emptyFlow()
         val pane = target.sessionId to target.blockId
         return channelFlow {
             combine(foregroundState, s.state) { visible, st ->
