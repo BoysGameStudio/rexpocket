@@ -2,76 +2,75 @@ package me.leaver.rexpocket.ui
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
 
 /**
- * Owns the jobs of the one interactive terminal. All methods are confined to the UI dispatcher.
- * A Compose collector is a consumer, not the owner of the terminal's lifetime.
- *
- * A retirement cancels its captured jobs immediately, joins them, then releases the old terminal.
- * The next stream/open/action waits for that retirement. Replacing a stream also joins the old
- * stream before running the new one. No mutex is held across an indefinitely collected flow.
+ * Owns the one interactive terminal. Calls are confined to the UI dispatcher.
+ * Stream disposal, navigation and foreground changes all use the same retirement barrier.
+ * Stop the stream AND its actions before releasing claims. An exceptional retirement blocks
+ * subsequent interaction rather than allowing a new terminal to bypass the failed cleanup.
  */
-internal class TerminalCoordinator(private val scope: CoroutineScope) {
-    private var stream: Job? = null
+internal class TerminalCoordinator(
+    private val scope: CoroutineScope,
+    private val cleanupScope: CoroutineScope = scope,
+) {
+    private data class Stream(val job: Deferred<Unit>, val release: (suspend () -> Unit)?)
+    private var stream: Stream? = null
     private var actions: Job? = null
-    private var retirement: Job? = null
+    private var retirement: Deferred<Unit>? = null
 
-    fun retire(opening: Job? = null, release: suspend () -> Unit): Job {
-        val oldStream = stream
+    fun retire(opening: Job? = null, release: suspend () -> Unit): Deferred<Unit> =
+        retireInternal(opening, release)
+
+    private fun retireInternal(opening: Job?, fallback: (suspend () -> Unit)?): Deferred<Unit> {
+        val old = stream
         val oldActions = actions
         val previous = retirement
         stream = null
         actions = null
         opening?.cancel()
-        oldStream?.cancel()
+        old?.job?.cancel()
         oldActions?.cancel()
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+        // Use a separate scope in the Activity: onCleared cancels viewModelScope before
+        // its cleanup hook runs. Retirement still has to join cancelled jobs.
+        val barrier = cleanupScope.async(start = CoroutineStart.LAZY) {
             previous?.join()
             opening?.join()
-            oldStream?.join()
+            old?.job?.join()
             oldActions?.join()
-            release()
-        }
-        retirement = job
-        job.start()
-        return job
-    }
-
-    fun startStream(collect: suspend () -> Unit): Job {
-        val previous = stream
-        val cleanup = retirement
-        previous?.cancel()
-        // Keep the predecessor barrier outside the cancellable stream. If B is cancelled while
-        // it is waiting for A's finally block, C still waits for A rather than only joining B.
-        val barrier = scope.launch(start = CoroutineStart.LAZY) {
-            cleanup?.join()
-            previous?.join()
+            (old?.release ?: fallback)?.invoke()
+            previous?.await()
+            Unit
         }
         retirement = barrier
         barrier.start()
-        // The producer is a child of the coordinator, not of the UI collector.
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            barrier.join()
+        return barrier
+    }
+
+    fun startStream(release: (suspend () -> Unit)? = null, collect: suspend () -> Unit): Deferred<Unit> {
+        val barrier = if (stream != null) retireInternal(null, null) else retirement
+        val job = scope.async(start = CoroutineStart.LAZY) {
+            barrier?.await()
             collect()
         }
-        stream = job
+        stream = Stream(job, release)
         job.start()
         return job
     }
 
-    fun forgetStream(job: Job) {
-        if (stream === job) stream = null
-    }
+    /** A disposed collector must never retire its replacement. */
+    fun finishStream(job: Job): Deferred<Unit>? =
+        if (stream?.job === job) retireInternal(null, null) else null
 
     fun launchAction(action: suspend () -> Unit): Job {
         val parent = actions?.takeIf { it.isActive }
             ?: SupervisorJob(scope.coroutineContext[Job]).also { actions = it }
         val cleanup = retirement
-        return scope.launch(parent) {
-            cleanup?.join()
+        return scope.async(parent) {
+            cleanup?.await()
             action()
         }
     }

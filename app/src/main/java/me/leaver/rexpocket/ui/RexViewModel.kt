@@ -62,6 +62,9 @@ import me.leaver.rexpocket.update.InstallResult
 import me.leaver.rexpocket.update.UpdateState
 import me.leaver.rexpocket.update.Updater
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -140,7 +143,9 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
 
     // Invalidated before changing the visible terminal, including callbacks from disposed views.
     private val _terminalEpoch = MutableStateFlow(0L)
-    private val terminalCoordinator = TerminalCoordinator(viewModelScope)
+    private val terminalCoordinator = TerminalCoordinator(
+        viewModelScope, CoroutineScope(teardown.coroutineContext + Dispatchers.Main.immediate),
+    )
     private val foregroundState = MutableStateFlow(true)
     private var openingJob: Job? = null
     private var displayedPane: Pair<String, String>? = null
@@ -824,14 +829,14 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Cancel actions before releasing a pane; a late Take over must not reclaim it. */
-    private fun queueTerminalCleanup(opening: Job? = null): Job {
+    private fun queueTerminalCleanup(opening: Job? = null): Deferred<Unit> {
         val old = session
         return terminalCoordinator.retire(opening) {
             if (old != null) withContext(NonCancellable) { old.deactivateTerminal() }
         }
     }
 
-    private fun invalidateTerminal(): Job {
+    private fun invalidateTerminal(): Deferred<Unit> {
         val opening = openingJob
         openingJob = null
         _opening.value = null
@@ -896,7 +901,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
                     ready
                 } ?: return@launch
                 // The preceding terminal collector and actions have to finish before another can take a pane.
-                cleanup.join()
+                cleanup.await()
                 if (selectedConnection !== c || epoch != _terminalEpoch.value) return@launch
                 // A cleanup may have had to reconnect this same host to abandon an uncertain claim.
                 withTimeout(30_000) { s.state.first { it.phase == Phase.Live } }
@@ -967,28 +972,32 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     fun watchPane(epoch: Long, target: TerminalTarget?, blockId: String): Flow<TerminalFeed> {
         val c = selectedConnection ?: return emptyFlow()
         val s = c.session ?: return emptyFlow()
-        if (!isCurrentTarget(epoch, target) || target?.blockId != blockId) return emptyFlow()
+        if (!isCurrentTerminal(epoch) || target?.hostId != c.target.id || target.blockId != blockId) return emptyFlow()
+        val pane = target.sessionId to target.blockId
         return channelFlow {
-            foregroundState.collectLatest { visible ->
-                if (!visible || !isCurrentTarget(epoch, target) || selectedConnection !== c) return@collectLatest
-                val job = terminalCoordinator.startStream stream@{
-                    if (!isCurrentTarget(epoch, target) || selectedConnection !== c || !foreground) return@stream
-                    try {
-                        s.watchPane(blockId).collect { send(it) }
-                        channel.close()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        channel.close(e)
-                    } finally {
-                        withContext(NonCancellable) { s.deactivateTerminal() }
-                    }
+            combine(foregroundState, s.state) { visible, st ->
+                visible && st.phase == Phase.Live && shownPane(st) == pane
+            }.distinctUntilChanged().collectLatest { ready ->
+                if (!ready || !isCurrentTarget(epoch, target) || selectedConnection !== c) return@collectLatest
+                val job = terminalCoordinator.startStream(release = { s.deactivateTerminal() }) stream@{
+                    if (!isCurrentTarget(epoch, target) || selectedConnection !== c || !foreground ||
+                        s.state.value.phase != Phase.Live) return@stream
+                    s.watchPane(blockId).collect { send(it) }
                 }
                 try {
-                    job.join()
+                    job.await()
+                } catch (e: CancellationException) {
+                    // A navigation retirement can cancel the producer without cancelling this
+                    // collector. A real collector cancellation must still propagate.
+                    currentCoroutineContext().ensureActive()
+                } catch (e: Exception) {
+                    channel.close(e)
                 } finally {
-                    withContext(NonCancellable) { job.cancelAndJoin() }
-                    terminalCoordinator.forgetStream(job)
+                    val cleanup = terminalCoordinator.finishStream(job)
+                    withContext(NonCancellable) {
+                        job.cancelAndJoin()
+                        cleanup?.await()
+                    }
                 }
             }
         }.flowOn(Dispatchers.Main.immediate)
@@ -1034,7 +1043,12 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
             Diagnostics.event(CONN_TAG, "returned: phase ${pocket.value.phase}, $pathKind")
             if (builtInTailnet) viewModelScope.launch(Dispatchers.IO) { tailscaleBox.returned() }
         }
-        if (leaving) queueTerminalCleanup()
+        if (leaving) {
+            val opening = openingJob
+            openingJob = null
+            _opening.value = null
+            queueTerminalCleanup(opening)
+        }
         foregroundState.value = visible
         connections.values.forEach { it.session?.setActive(visible) }
         if (visible) updateWatchNotification()

@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TerminalCoordinatorTest {
@@ -89,10 +90,49 @@ class TerminalCoordinatorTest {
             withTimeout(1_000) { started.await() }
             val second = coordinator.startStream { replacementStarted.complete(Unit); awaitCancellation() }
             withTimeout(1_000) { replacementStarted.await() }
-            coordinator.forgetStream(first)
+            assertEquals(null, coordinator.finishStream(first))
             withTimeout(1_000) { coordinator.retire { }.join() }
             assertFalse(second.isActive)
         } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun collectorDisposalWaitsForActionsBeforeReleasingClaims() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
+        val allowAction = CompletableDeferred<Unit>()
+        try {
+            val coordinator = TerminalCoordinator(scope)
+            val entered = CompletableDeferred<Unit>()
+            val actionStarted = CompletableDeferred<Unit>()
+            val actionCancelling = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
+            val stream = coordinator.startStream(release = { released.complete(Unit) }) {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            withTimeout(1_000) { entered.await() }
+            coordinator.launchAction {
+                try {
+                    actionStarted.complete(Unit)
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        actionCancelling.complete(Unit)
+                        allowAction.await()
+                    }
+                }
+            }
+            withTimeout(1_000) { actionStarted.await() }
+            val retirement = checkNotNull(coordinator.finishStream(stream))
+            withTimeout(1_000) { actionCancelling.await() }
+            assertFalse(released.isCompleted)
+            allowAction.complete(Unit)
+            withTimeout(1_000) { retirement.await() }
+            assertTrue(released.isCompleted)
+        } finally {
+            allowAction.complete(Unit)
             scope.cancel()
         }
     }
