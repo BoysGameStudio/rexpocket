@@ -576,6 +576,16 @@ private class FakeRexForClose(
                     webSocket.send(response(id, JSONObject().put("view", viewJson(sid))))
                 }
             }
+            "session.list_blocks" -> {
+                val sid = payload.optString("session_id")
+                if (sid in destroyedSessions || !liveBlocks.containsKey(sid)) {
+                    webSocket.send(error(id, "session_not_found", 404, "session not found"))
+                } else {
+                    val blocks = JSONArray()
+                    liveBlocks[sid].orEmpty().forEach { blocks.put(JSONObject().put("block_id", it)) }
+                    webSocket.send(response(id, JSONObject().put("blocks", blocks)))
+                }
+            }
             "session.view" -> {
                 val sid = payload.optString("session_id")
                 if (sid in destroyedSessions || !liveBlocks.containsKey(sid)) {

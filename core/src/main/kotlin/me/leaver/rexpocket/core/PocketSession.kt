@@ -78,6 +78,8 @@ data class PocketState(
     val owning: Boolean = false,
     /** True after the pane was handed back to the desktop, so taking it again has to be asked for. */
     val released: Boolean = false,
+    /** Pane status RPCs that completed for this control connection, including empty status. */
+    val statusKnown: Set<String> = emptySet(),
 ) {
     val workingDirectory: WorkingDirectory? get() = view?.focusedBlock()?.id?.let { directories[it] }
     val pwd: String? get() = workingDirectory?.path
@@ -373,11 +375,13 @@ class PocketSession(
                         // Only treat a bad_request as settled if the authoritative view no longer
                         // contains that pane (a close event may not have arrived yet).
                         try {
-                            val view = parseView(client.call("session.view",
-                                JSONObject().put("session_id", sid), timeoutMs = 500))
-                            if (view.sessionId == sid && view.allBlocks().none { it.id == block }) {
-                                return@withTimeoutOrNull true
-                            }
+                            // A detached block is absent from session.view but still exists.
+                            val list = client.call("session.list_blocks",
+                                JSONObject().put("session_id", sid), timeoutMs = 500).optJSONArray("blocks")
+                            if (list != null && (0 until list.length()).all {
+                                    list.optJSONObject(it)?.optNullableString("block_id") != null &&
+                                        list.optJSONObject(it)?.optNullableString("block_id") != block
+                                }) return@withTimeoutOrNull true
                         } catch (cancel: CancellationException) {
                             throw cancel
                         } catch (missing: RexCallException) {
@@ -820,7 +824,8 @@ class PocketSession(
                 _state.update {
                     it.copy(clientId = welcome.clientId, resumed = welcome.resumed,
                         view = null, views = emptyMap(), blockStatus = emptyMap(),
-                        directories = emptyMap(), programs = emptyMap(), titles = emptyMap())
+                        directories = emptyMap(), programs = emptyMap(), titles = emptyMap(),
+                        statusKnown = emptySet(), owning = false)
                 }
             }
             coroutineScope {
@@ -1034,8 +1039,11 @@ class PocketSession(
 
     private fun publishStatus() = synchronized(statusLock) {
         _state.update { st ->
+            val visible = st.views.values.flatMap { it.allBlocks() }.map { it.id }.toSet()
             val summary = LinkedHashMap<String, ProgramRecord>()
-            for ((block, records) in statusRecords) summarizeStatus(records.values.toList())?.let { summary[block] = it }
+            for ((block, records) in statusRecords) if (block in visible) {
+                summarizeStatus(records.values.toList())?.let { summary[block] = it }
+            }
             // A program that reported itself names the pane; otherwise the foreground process does.
             val programs = LinkedHashMap<String, String>()
             for (block in statusRecords.keys + foregrounds.keys) {
@@ -1052,14 +1060,33 @@ class PocketSession(
             }
             st.copy(
                 blockStatus = summary,
-                directories = directories,
-                programs = programs,
-                titles = HashMap(titleOf),
+                directories = directories.filterKeys { it in visible },
+                programs = programs.filterKeys { it in visible },
+                titles = titleOf.filterKeys { it in visible },
+                statusKnown = statusRead.intersect(visible),
             )
         }
     }
 
+    private fun forgetRemovedBlocks(blocks: Collection<String>) = synchronized(statusLock) {
+        val visible = _state.value.views.values.flatMap { it.allBlocks() }.map { it.id }.toSet()
+        for (block in blocks) {
+            if (block in visible) continue
+            statusRead -= block
+            statusRecords -= block
+            pwds -= block
+            processCwds -= block
+            processHomes -= block
+            foregrounds -= block
+            titleOf -= block
+            reportedDuringRead -= block
+            releasedBlocks -= block
+        }
+        publishStatus()
+    }
+
     private fun dropSession(id: String) {
+        val removed = _state.value.views[id]?.allBlocks()?.map { it.id }.orEmpty()
         _state.update {
             val rest = it.sessions.filter { s -> s.id != id }
             val view = if (it.view?.sessionId == id) null else it.view
@@ -1070,11 +1097,15 @@ class PocketSession(
                 activeSessionId = if (it.activeSessionId == id) rest.firstOrNull()?.id else it.activeSessionId,
             )
         }
+        places.remove(id)
+        forgetRemovedBlocks(removed)
     }
 
     private suspend fun refreshSessionList() {
         val payload = rpc("session.list", null)
         val sessions = parseSessions(payload.optJSONArray("sessions"))
+        val ids = sessions.map { it.id }.toSet()
+        _state.value.views.keys.filter { it !in ids }.forEach(::dropSession)
         _state.update { it.copy(sessions = sessions) }
         val known = _state.value.views.keys
         loadSessionViews(sessions.map { it.id }.filter { it !in known }, skip = _state.value.activeSessionId)
@@ -1112,6 +1143,7 @@ class PocketSession(
         val place = places[fromRex.sessionId]
         if (place != null && fromRex.allBlocks().none { it.id == place }) places.remove(fromRex.sessionId)
         val view = fromRex.placedAt(places[fromRex.sessionId])
+        val oldBlocks = _state.value.views[view.sessionId]?.allBlocks()?.map { it.id }.orEmpty()
         _state.update {
             val known = it.views[view.sessionId]?.revision ?: -1
             if (view.revision < known) return@update it
@@ -1124,6 +1156,7 @@ class PocketSession(
                 sessions = mergeSession(it.sessions, ListedSession(view.sessionId, view.label)),
             )
         }
+        forgetRemovedBlocks(oldBlocks)
     }
 
     /**
@@ -1456,6 +1489,7 @@ class PocketSession(
                     if (block.id in statusRead) continue
                     if (block.creator != null && block.creator != "com.superlogical.terminal") {
                         statusRead += block.id
+                        read = true
                         continue
                     }
                     readStatus(sid, block.id)
@@ -1488,6 +1522,11 @@ class PocketSession(
                 val titleReply = title.await()
                 // An event that landed while this was in flight is newer than the answer; it wins.
                 synchronized(statusLock) {
+                    // A read started before a pane was removed must not repopulate its cache.
+                    if (reportedDuringRead[block] !== reported ||
+                        _state.value.views[sid]?.allBlocks()?.none { it.id == block } != false) {
+                        return@coroutineScope
+                    }
                     if ("program_status_changed" !in reported.events) statusRecords[block] = records
                     if ("pwd_changed" !in reported.events) {
                         if (dir == null) pwds -= block else pwds[block] = dir
@@ -1509,15 +1548,17 @@ class PocketSession(
                         val named = programTitle(titleReply)
                         if (named == null) titleOf -= block else titleOf[block] = named
                     }
+                    statusRead += block
                 }
             }
-            statusRead += block
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             // Left unread, so the next sweep asks again; sweeps are a wake or half a minute apart.
         } finally {
-            synchronized(statusLock) { reportedDuringRead -= block }
+            synchronized(statusLock) {
+                if (reportedDuringRead[block] === reported) reportedDuringRead -= block
+            }
         }
     }
 

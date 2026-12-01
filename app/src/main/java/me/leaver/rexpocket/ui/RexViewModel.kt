@@ -418,6 +418,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
                 connections.values.forEach { it.session?.setWatching(on) }
                 if (!on) {
                     watchLabel = null
+                    Alerts.clearAll(app)
                     Alerts.unwatch(app)
                 }
             }
@@ -756,16 +757,25 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun raiseAlerts(c: HostConnection, s: PocketSession) {
         val app = getApplication<Application>()
         val hostId = c.target.id
-        combine(s.state, route, _selectedHostId) { st, r, selected ->
-            Triple(st, r, selected)
-        }.collect { (st, r, selected) ->
-            if (st.phase != Phase.Live) return@collect
-            val changes = c.attention.observe(st.blockStatus)
+        combine(s.state, _terminalUi, foregroundState) { st, terminal, visible ->
+            Triple(st, terminal, visible)
+        }.collect { (st, terminal, visible) ->
+            if (!connections.isCurrent(c)) return@collect
+            if (st.phase != Phase.Live) {
+                // The last notification is not a current status while this host is offline.
+                Alerts.clearHost(app, hostId)
+                return@collect
+            }
+            val known = st.views.values.flatMap { it.allBlocks() }.map { it.id }.toSet()
+            val completeViews = st.sessions.all { it.id in st.views }
+            val absent = st.statusKnown + if (completeViews) c.attention.pendingBlocks() - known else emptySet()
+            val changes = c.attention.observe(st.blockStatus.filterKeys { it in known }, absent)
             changes.settled.forEach { Alerts.settle(app, hostId, it) }
-            if (selected == hostId && r == Route.Term && foreground) {
+            if (terminal.hostId == hostId && terminal.route == Route.Term && visible) {
                 shownPane(st)?.let { (_, block) -> Alerts.settle(app, hostId, block) }
             }
-            if (foreground || !Alerts.enabled.value) return@collect
+            // Preserve upstream policy: system notifications are background-only.
+            if (visible || !Alerts.enabled.value) return@collect
             for (block in changes.raised) alertFor(app, st, c.target, block)?.let { Alerts.raise(app, it) }
         }
     }
@@ -784,9 +794,13 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openAlert(target: AlertTarget) {
         val saved = store.find(target.hostId) ?: return
+        if (!store.monitoringEnabled(saved.id)) return
         openedFromAlert = true
         enterSession(saved, Opening.Existing(saved.id, target.sessionId)) {
             openSession(target.sessionId, target.blockId)
+            if (shownPane(state.value) != (target.sessionId to target.blockId)) {
+                throw me.leaver.rexpocket.core.NotReadyException("The alert's pane no longer exists")
+            }
         }
     }
 
@@ -1303,7 +1317,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
             job
         } else null
         connections.remove(c, terminalRetired)
-        c.attention.observe(emptyMap()).settled.forEach { Alerts.settle(getApplication(), hostId, it) }
+        Alerts.clearHost(getApplication(), hostId)
     }
 }
 
