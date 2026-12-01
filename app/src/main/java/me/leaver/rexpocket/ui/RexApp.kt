@@ -31,7 +31,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
-import androidx.lifecycle.viewmodel.compose.viewModel
 import me.leaver.rexpocket.R
 import me.leaver.rexpocket.core.Trouble
 import me.leaver.rexpocket.data.SavedHost
@@ -47,7 +46,7 @@ import me.leaver.rexpocket.update.UpdateState
 // float over both.
 
 @Composable
-fun RexPocketApp(model: RexViewModel = viewModel()) {
+fun RexPocketApp(model: RexViewModel) {
     val terminal by model.terminalUi.collectAsState()
     val route = terminal.route
     val pocket = terminal.pocket
