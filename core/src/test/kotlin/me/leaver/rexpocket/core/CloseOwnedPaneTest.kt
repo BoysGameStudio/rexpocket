@@ -96,6 +96,26 @@ class CloseOwnedPaneTest {
     }
 
     @Test
+    fun bootstrapIgnoresOldEventsButAppliesNewerEventsBeforeReply() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, sequencedBootstrapEvents = true).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                val state = withTimeout(5_000) {
+                    session.state.first { it.phase == Phase.Live &&
+                        it.sessions.any { entry -> entry.id == "session:1" && entry.label == "new label" } }
+                }
+                assertEquals("session:1", state.activeSessionId)
+                assertEquals("new label", state.view?.label)
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun retiringTerminalRejectsQueuedInputWithoutClosingHealthyControl() = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, holdFirstWrite = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -495,6 +515,7 @@ private class FakeRexForClose(
     private val processHome: String? = null,
     private val processEventBeforeReply: JSONObject? = null,
     private val holdFirstWrite: Boolean = false,
+    private val sequencedBootstrapEvents: Boolean = false,
 ) : AutoCloseable {
     private val server = MockWebServer()
     private val sessionOrder = CopyOnWriteArrayList(initialSessions.keys)
@@ -600,12 +621,22 @@ private class FakeRexForClose(
                     }
                 }
                 val first = sessionOrder.first { it !in destroyedSessions }
+                if (sequencedBootstrapEvents) {
+                    // Both events arrive before the snapshot: one is already represented by the
+                    // snapshot, one describes a change after the snapshot was taken.
+                    webSocket.send(JSONObject().put("type", "event").put("seq", 4)
+                        .put("payload", JSONObject().put("type", "session_destroyed")
+                            .put("payload", JSONObject().put("session_id", first))).toString())
+                    webSocket.send(JSONObject(sessionEvent(first, "session_label_changed",
+                        JSONObject().put("label", "new label"))).put("seq", 6).toString())
+                }
                 webSocket.send(
                     response(
                         id,
                         JSONObject()
                             .put("attach_all", JSONObject().put("sessions", sessions))
                             .put("selected_session", JSONObject().put("view", viewJson(first))),
+                        seq = if (sequencedBootstrapEvents) 5 else 0,
                     ),
                 )
             }
@@ -802,10 +833,10 @@ private class FakeRexForClose(
         }
     }
 
-    private fun response(id: String, payload: JSONObject) = JSONObject()
+    private fun response(id: String, payload: JSONObject, seq: Long = 0) = JSONObject()
         .put("type", "response")
         .put("id", id)
-        .put("seq", 0)
+        .put("seq", seq)
         .put("payload", payload)
         .toString()
 

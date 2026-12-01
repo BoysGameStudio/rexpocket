@@ -44,6 +44,12 @@ private fun terminalChunkEnd(text: String, start: Int, budget: Int): Int {
  * One Rex control connection: WebSocket `GET /api/control`, subprotocol `rex.control.v1`.
  * Every message is one JSON object. See the server's `/llms.txt`.
  */
+data class ControlEvent(val payload: JSONObject, val sequence: Long?)
+internal data class ControlReply(val payload: JSONObject, val sequence: Long?)
+
+private fun JSONObject.controlSequence(): Long? =
+    optLong("seq", Long.MIN_VALUE).takeUnless { it == Long.MIN_VALUE }
+
 class RexClient(
     private val http: OkHttpClient = defaultHttp(),
     private val connectTimeoutMs: Long = 12_000,
@@ -59,13 +65,13 @@ class RexClient(
     @Volatile private var socket: WebSocket? = null
 
     private val finished = CompletableDeferred<Throwable?>()
-    private val _events = MutableSharedFlow<JSONObject>(
+    private val _events = MutableSharedFlow<ControlEvent>(
         replay = 64,
         extraBufferCapacity = 256,
         // A dropped status event leaves a monitor silently stale. Reconnect and bootstrap instead.
         onBufferOverflow = BufferOverflow.SUSPEND,
     )
-    val events: SharedFlow<JSONObject> = _events
+    val events: SharedFlow<ControlEvent> = _events
 
     suspend fun awaitClosed(): Throwable? = finished.await()
 
@@ -90,7 +96,10 @@ class RexClient(
         }
     }
 
-    suspend fun call(method: String, payload: JSONObject? = null, timeoutMs: Long = CALL_TIMEOUT_MS): JSONObject {
+    suspend fun call(method: String, payload: JSONObject? = null, timeoutMs: Long = CALL_TIMEOUT_MS): JSONObject =
+        callWithSequence(method, payload, timeoutMs).payload
+
+    internal suspend fun callWithSequence(method: String, payload: JSONObject? = null, timeoutMs: Long = CALL_TIMEOUT_MS): ControlReply {
         val id = ids.incrementAndGet().toString()
         return awaitReply(id, method, request(id, method, payload), timeoutMs)
     }
@@ -119,7 +128,7 @@ class RexClient(
         }
     }
 
-    private suspend fun awaitReply(id: String, method: String, msg: JSONObject, timeoutMs: Long): JSONObject {
+    private suspend fun awaitReply(id: String, method: String, msg: JSONObject, timeoutMs: Long): ControlReply {
         if (closed.get()) throw ConnectionDroppedException("Connection closed", null)
         val ws = socket ?: throw IllegalStateException("Not connected to Rex")
         // Rex closes a connection whose first message is not the hello, so nothing else goes out
@@ -147,7 +156,7 @@ class RexClient(
                     message = err.optString("message", "request failed"),
                 )
             }
-            return response.optJSONObject("payload") ?: JSONObject()
+            return ControlReply(response.optJSONObject("payload") ?: JSONObject(), response.controlSequence())
         } finally {
             pending.remove(id)
         }
@@ -227,7 +236,7 @@ class RexClient(
                 }
                 "event" -> {
                     val payload = obj.optJSONObject("payload") ?: return
-                    if (!_events.tryEmit(payload)) abort()
+                    if (!_events.tryEmit(ControlEvent(payload, obj.controlSequence()))) abort()
                 }
             }
         }

@@ -837,12 +837,17 @@ class PocketSession(
                 }
             }
             coroutineScope {
-                val bootstrapped = CompletableDeferred<Unit>()
+                val bootstrapped = CompletableDeferred<Long?>()
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     client.events.collect { event ->
-                        bootstrapped.await()
+                        val snapshotSequence = bootstrapped.await()
+                        val eventSequence = event.sequence
+                        // The server may deliver events before the bootstrap response. Its snapshot
+                        // already includes events at or below the response sequence.
+                        if (snapshotSequence != null && eventSequence != null &&
+                            eventSequence <= snapshotSequence) return@collect
                         try {
-                            onEvent(event)
+                            onEvent(event.payload)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -850,13 +855,13 @@ class PocketSession(
                         }
                     }
                 }
-                bootstrap()
+                val snapshotSequence = bootstrap(client)
                 synchronized(resumeLock) {
                     if (abandonedClient === client) throw ConnectionDroppedException("Client retired during bootstrap", null)
                     attached.value = true
                     _state.update { it.copy(phase = Phase.Live, problem = null) }
                 }
-                bootstrapped.complete(Unit)
+                bootstrapped.complete(snapshotSequence)
                 if (!ready.isCompleted) ready.complete(Unit)
                 streams.forEach { it.retryNow() }
                 // Framing a long transcript includes JSON escaping and UTF-8 sizing.
@@ -888,13 +893,14 @@ class PocketSession(
         }
     }
 
-    private suspend fun bootstrap() {
+    private suspend fun bootstrap(client: RexClient): Long? {
         // 'all' adds block events - a program's status, the shell's directory - which the screen
         // would otherwise have to poll for, one round trip each.
         val body = JSONObject().put("event_scope", "all")
         val preferredId = preferred
         if (!preferredId.isNullOrBlank()) body.put("preferred_session_id", preferredId)
-        val payload = rpc("session.bootstrap", body)
+        val reply = client.callWithSequence("session.bootstrap", body)
+        val payload = reply.payload
         val sessions = parseSessions(payload.optJSONObject("attach_all")?.optJSONArray("sessions"))
         val selected = payload.optJSONObject("selected_session")
         val view = selected?.optJSONObject("view")?.let { parseView(it) }?.let { it.placedAt(places[it.sessionId]) }
@@ -908,6 +914,7 @@ class PocketSession(
             )
         }
         preferred = active
+        return reply.sequence
     }
 
     /**
