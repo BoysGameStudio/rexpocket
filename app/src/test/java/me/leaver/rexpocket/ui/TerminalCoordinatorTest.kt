@@ -45,11 +45,11 @@ class TerminalCoordinatorTest {
     @Test
     fun rapidReplacementCannotSkipAnEarlierNonCancellableRelease() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
+        val allowRelease = CompletableDeferred<Unit>()
         try {
             val coordinator = TerminalCoordinator(scope)
             val entered = CompletableDeferred<Unit>()
             val releasing = CompletableDeferred<Unit>()
-            val allowRelease = CompletableDeferred<Unit>()
             val newest = CompletableDeferred<Unit>()
             coordinator.startStream {
                 try {
@@ -72,6 +72,8 @@ class TerminalCoordinatorTest {
             withTimeout(1_000) { middle.join(); last.join() }
             assertEquals(Unit, newest.await())
         } finally {
+            // A failed assertion must not strand the deliberately non-cancellable release.
+            allowRelease.complete(Unit)
             scope.cancel()
         }
     }

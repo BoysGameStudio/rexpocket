@@ -2,6 +2,7 @@ package me.leaver.rexpocket.core
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -90,6 +91,38 @@ class CloseOwnedPaneTest {
                     b.stop()
                     scope.cancel()
                 }
+            }
+        }
+    }
+
+    @Test
+    fun retiringTerminalRejectsQueuedInputWithoutClosingHealthyControl() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, holdFirstWrite = true).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.state.first { it.phase == Phase.Live } }
+                val first = session.writeBytesAwaitable("first".toByteArray())
+                val reply = withTimeout(5_000) { rex.heldWriteReply.await() }
+                val queued = session.writeBytesAwaitable("retired".toByteArray())
+                // Enter retirement up to its suspension on inputDispatch while the first
+                // request is held. The queued request is now in the old generation.
+                val retired = launch(start = CoroutineStart.UNDISPATCHED) { session.deactivateTerminal() }
+                reply()
+                withTimeout(5_000) {
+                    first.await()
+                    retired.join()
+                    assertTrue(runCatching { queued.await() }.exceptionOrNull() is NotReadyException)
+                }
+                assertEquals(listOf("first"), rex.writeCalls.toList())
+                assertEquals(Phase.Live, session.state.value.phase)
+                assertEquals(1, rex.controlConnectionCount.get())
+                withTimeout(5_000) { session.writeBytesAwaitable("next".toByteArray()).await() }
+                assertEquals(listOf("first", "next"), rex.writeCalls.toList())
+            } finally {
+                session.stop()
+                scope.cancel()
             }
         }
     }
@@ -461,6 +494,7 @@ private class FakeRexForClose(
     private val processDirectories: Map<String, String> = emptyMap(),
     private val processHome: String? = null,
     private val processEventBeforeReply: JSONObject? = null,
+    private val holdFirstWrite: Boolean = false,
 ) : AutoCloseable {
     private val server = MockWebServer()
     private val sessionOrder = CopyOnWriteArrayList(initialSessions.keys)
@@ -481,6 +515,8 @@ private class FakeRexForClose(
     val closeBlockCalls = CopyOnWriteArrayList<String>()
     val destroyedSessions = CopyOnWriteArrayList<String>()
     val sessionNotFoundViews = CopyOnWriteArrayList<String>()
+    val writeCalls = CopyOnWriteArrayList<String>()
+    val heldWriteReply = CompletableDeferred<() -> Unit>()
 
     private val ticket = ByteArray(16) { (it + 1).toByte() }
     private val ticketText = Base64.getUrlEncoder().withoutPadding().encodeToString(ticket)
@@ -551,6 +587,11 @@ private class FakeRexForClose(
         val method = message.getString("method")
         val payload = message.optJSONObject("payload") ?: JSONObject()
         when (method) {
+            TERMINAL_WRITE -> {
+                writeCalls += payload.optJSONObject("args")?.optString("data").orEmpty()
+                val answer: () -> Unit = { webSocket.send(response(id, JSONObject())); Unit }
+                if (holdFirstWrite && writeCalls.size == 1) heldWriteReply.complete(answer) else answer()
+            }
             "session.bootstrap" -> {
                 val sessions = JSONArray()
                 for (sid in sessionOrder) {

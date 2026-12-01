@@ -1192,6 +1192,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     fun attachUpload(epoch: Long, target: TerminalTarget?, uri: Uri) {
         if (!isCurrentTarget(epoch, target) || target == null) return
         val s = session ?: return
+        if (s.state.value.phase != Phase.Live) return
         if (_upload.value?.running == true) return
         clearUpload()
         val name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
@@ -1219,13 +1220,19 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // A reconnect temporarily clears the live view, but does not change the selected terminal.
+    // Uploads have a separate connection; keep their outcome even if the control link is down.
+    // A real selection change increments the epoch and retires the attempt.
     private fun isCurrentUpload(attempt: UploadAttempt): Boolean =
-        uploadAttempt === attempt && session === attempt.session && isCurrentTarget(attempt.epoch, attempt.target)
+        uploadAttempt === attempt && session === attempt.session &&
+            isCurrentTerminal(attempt.epoch) && _selectedHostId.value == attempt.target.hostId &&
+            displayedPane == (attempt.target.sessionId to attempt.target.blockId)
 
     /** Sends again only to the original pane, and never after an uncertain half-close. */
     fun retryUpload(epoch: Long, target: TerminalTarget?) {
         if (!isCurrentTarget(epoch, target)) return
         val old = uploadAttempt ?: return
+        if (old.session.state.value.phase != Phase.Live) return
         if (!isCurrentUpload(old) || old.job?.isCompleted == false || old.file == null ||
             _upload.value?.phase != UploadPhase.Failed || _upload.value?.retryable != true) return
         val attempt = UploadAttempt(epoch, old.session, old.target, old.name)
@@ -1295,8 +1302,10 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     fun act(epoch: Long, target: TerminalTarget?, block: suspend PocketSession.() -> Unit) {
         if (!isCurrentTarget(epoch, target) || !foreground) return
         val s = session ?: return
+        if (s.state.value.phase != Phase.Live) return
         terminalCoordinator.launchAction action@{
-            if (!isCurrentTarget(epoch, target) || session !== s || !foreground) return@action
+            if (!isCurrentTarget(epoch, target) || session !== s || !foreground ||
+                s.state.value.phase != Phase.Live) return@action
             try {
                 s.block()
             } catch (e: CancellationException) {

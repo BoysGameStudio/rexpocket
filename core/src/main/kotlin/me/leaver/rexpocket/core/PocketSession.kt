@@ -193,6 +193,7 @@ class PocketSession(
 
     private class InputCall(val method: String, val payload: JSONObject) {
         var generation: Long = 0
+        var connection: RexClient? = null
         val done = CompletableDeferred<Unit>()
     }
 
@@ -731,7 +732,11 @@ class PocketSession(
 
     /** Queues [call] behind everything typed before it; the result completes once Rex has it. */
     private fun input(call: InputCall): CompletableDeferred<Unit> {
-        if (clientRef.get() == null) throw NotReadyException("Not connected yet")
+        val client = clientRef.get() ?: throw NotReadyException("Not connected yet")
+        if (!attached.value || state.value.phase != Phase.Live) throw NotReadyException("Not connected yet")
+        // Bind queued input to the exact control client as well as the terminal generation.
+        // An enqueue racing the old connection's final drain must never reach a new client.
+        call.connection = client
         call.generation = inputGeneration.get()
         input.trySend(call)
         return call.done
@@ -754,7 +759,8 @@ class PocketSession(
                 var length = first.data().length.toLong()
                 while (length < limit) {
                     val next = input.tryReceive().getOrNull() ?: break
-                    if (next.generation == first.generation && next.isWrite() && next.target() == first.target()) {
+                    if (next.connection === first.connection && next.generation == first.generation &&
+                        next.isWrite() && next.target() == first.target()) {
                         batch += next
                         length += next.data().length
                     } else {
@@ -766,7 +772,9 @@ class PocketSession(
             }
             try {
                 inputDispatch.withLock {
-                    fun current() = first.generation == inputGeneration.get()
+                    fun current() = first.connection === client &&
+                        clientRef.get() === client && attached.value &&
+                        first.generation == inputGeneration.get()
                     if (!current()) throw NotReadyException("Terminal input was cancelled by navigation")
                     if (first.isWrite()) {
                         val text = if (batch.size == 1) first.data() else batch.joinToString("") { it.data() }
