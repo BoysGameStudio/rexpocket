@@ -3,6 +3,9 @@ package me.leaver.rexpocket.ui
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -34,6 +37,40 @@ class TerminalCoordinatorTest {
             withTimeout(1_000) { retired.join(); second.join() }
             assertFalse(first.isActive)
             assertEquals(listOf("stream stopped", "released", "new stream"), order)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun rapidReplacementCannotSkipAnEarlierNonCancellableRelease() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
+        try {
+            val coordinator = TerminalCoordinator(scope)
+            val entered = CompletableDeferred<Unit>()
+            val releasing = CompletableDeferred<Unit>()
+            val allowRelease = CompletableDeferred<Unit>()
+            val newest = CompletableDeferred<Unit>()
+            coordinator.startStream {
+                try {
+                    entered.complete(Unit)
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        releasing.complete(Unit)
+                        allowRelease.await()
+                    }
+                }
+            }
+            withTimeout(1_000) { entered.await() }
+            val middle = coordinator.startStream { error("superseded stream must not open") }
+            withTimeout(1_000) { releasing.await() }
+            val last = coordinator.startStream { newest.complete(Unit) }
+            yield()
+            assertFalse(newest.isCompleted)
+            allowRelease.complete(Unit)
+            withTimeout(1_000) { middle.join(); last.join() }
+            assertEquals(Unit, newest.await())
         } finally {
             scope.cancel()
         }

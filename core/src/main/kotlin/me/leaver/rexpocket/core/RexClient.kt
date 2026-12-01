@@ -56,7 +56,7 @@ class RexClient(
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val opened = CompletableDeferred<Welcome>()
     private val closed = AtomicBoolean(false)
-    private var socket: WebSocket? = null
+    @Volatile private var socket: WebSocket? = null
 
     private val finished = CompletableDeferred<Throwable?>()
     private val _events = MutableSharedFlow<JSONObject>(
@@ -76,7 +76,9 @@ class RexClient(
             .url(endpoint.ws("/api/control"))
             .header("Sec-WebSocket-Protocol", "rex.control.v1")
             .build()
+        if (closed.get()) throw ConnectionDroppedException("Connection already closed", null)
         socket = http.newWebSocket(request, listener(reconnectToken))
+        if (closed.get()) socket?.cancel()
         // withTimeout throws a CancellationException, which callers rightly pass through; a host
         // that never says hello is a failure to retry, not a cancellation.
         return try {
@@ -98,17 +100,19 @@ class RexClient(
         }
 
     /** The receiver limits the complete UTF-8 JSON message, including escaping and the request ID. */
-    internal suspend fun writeTerminal(payload: JSONObject, text: String) {
+    internal suspend fun writeTerminal(payload: JSONObject, text: String, stillCurrent: () -> Boolean = { true }) {
         val limit = checkNotNull(welcome).maxMessageBytes
         val args = payload.getJSONObject("args")
         var start = 0
         while (start < text.length) {
+            if (!stillCurrent()) throw NotReadyException("Terminal input was cancelled by navigation")
             val id = ids.incrementAndGet().toString()
             args.put("data", "")
             val message = request(id, TERMINAL_WRITE, payload)
             val budget = limit - message.toString().utf8Size().toInt()
             val end = terminalChunkEnd(text, start, budget)
             args.put("data", text.substring(start, end))
+            if (!stillCurrent()) throw NotReadyException("Terminal input was cancelled by navigation")
             awaitReply(id, TERMINAL_WRITE, message, CALL_TIMEOUT_MS)
             start = end
         }
@@ -168,8 +172,18 @@ class RexClient(
         finish(null)
     }
 
+    /** Stop an uncertain client without leaving its outgoing WebSocket queue active. */
+    internal fun abort() {
+        close()
+        socket?.cancel()
+    }
+
     private fun listener(reconnectToken: String?): WebSocketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (closed.get()) {
+                webSocket.cancel()
+                return
+            }
             val hello = JSONObject()
                 .put("type", "hello")
                 .put("api_revision", apiRevision)

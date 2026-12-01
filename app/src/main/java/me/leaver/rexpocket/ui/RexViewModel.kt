@@ -813,7 +813,10 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
                     ready
                 } ?: return@launch
                 // The preceding terminal collector and actions have to finish before another can take a pane.
-                cleanup?.join()
+                cleanup.join()
+                if (selectedConnection !== c || epoch != _terminalEpoch.value) return@launch
+                // A cleanup may have had to reconnect this same host to abandon an uncertain claim.
+                withTimeout(30_000) { s.state.first { it.phase == Phase.Live } }
                 if (selectedConnection !== c || epoch != _terminalEpoch.value) return@launch
                 s.open()
                 if (selectedConnection === c && epoch == _terminalEpoch.value) {

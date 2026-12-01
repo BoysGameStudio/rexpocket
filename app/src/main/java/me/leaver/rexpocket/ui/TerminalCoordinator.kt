@@ -44,11 +44,17 @@ internal class TerminalCoordinator(private val scope: CoroutineScope) {
         val previous = stream
         val cleanup = retirement
         previous?.cancel()
-        // The producer is a child of the coordinator, not of the UI collector.
-        // The UI also cancels it on disposal, but a host switch need not wait for that disposal.
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+        // Keep the predecessor barrier outside the cancellable stream. If B is cancelled while
+        // it is waiting for A's finally block, C still waits for A rather than only joining B.
+        val barrier = scope.launch(start = CoroutineStart.LAZY) {
             cleanup?.join()
             previous?.join()
+        }
+        retirement = barrier
+        barrier.start()
+        // The producer is a child of the coordinator, not of the UI collector.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            barrier.join()
             collect()
         }
         stream = job

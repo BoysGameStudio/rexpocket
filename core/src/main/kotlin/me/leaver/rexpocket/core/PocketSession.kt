@@ -153,7 +153,11 @@ class PocketSession(
 
     private var lastResize: TermSize? = null
     private var preferred: String? = null
+    // The runner and terminal retirement can race with a reconnect handshake. Clearing a token
+    // must also prevent an abandoned handshake from storing it again.
+    private val resumeLock = Any()
     private var reconnectToken: String? = null
+    private var abandonedClient: RexClient? = null
     private val ready = CompletableDeferred<Unit>()
     private var runner: Job? = null
     @Volatile private var runnerScope: CoroutineScope? = null
@@ -175,8 +179,11 @@ class PocketSession(
      * the order, and nothing else waits on it, so input never queues behind another call.
      */
     private val input = Channel<InputCall>(Channel.UNLIMITED)
+    private val inputGeneration = java.util.concurrent.atomic.AtomicLong()
+    private val inputDispatch = Mutex()
 
     private class InputCall(val method: String, val payload: JSONObject) {
+        var generation: Long = 0
         val done = CompletableDeferred<Unit>()
     }
 
@@ -318,44 +325,70 @@ class PocketSession(
      * Unlike Release, navigating away does not mark a pane as explicitly released.
      */
     suspend fun deactivateTerminal() {
+        // New UI actions have already been fenced by the coordinator. Do not dispatch queued
+        // input from the retired terminal. An RPC already sent cannot be recalled.
+        inputGeneration.incrementAndGet()
+        val inputClient = clientRef.get()
+        val drained = withTimeoutOrNull(2_000) { inputDispatch.withLock { true } } == true
         ownership.withLock {
-            val client = clientRef.get()
-            val block = ownedBlock
-            val sid = ownedSession
-            if (client != null && block != null && sid != null) {
-                // A transient failure must not leave an unattended pane at the phone's size.
-                // Retry the same control connection, then drop only that connection if necessary.
-                val released = withTimeoutOrNull(2_500) {
-                    repeat(2) {
-                        try {
-                            client.call(
-                                "session.disown_block",
-                                JSONObject().put("session_id", sid).put("block_ids", JSONArray().put(block)),
-                                timeoutMs = 1_000,
-                            )
-                            return@withTimeoutOrNull true
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: RexCallException) {
-                            if (e.code in setOf("bad_request", "not_found", "session_not_found")) {
-                                return@withTimeoutOrNull true
-                            }
-                        } catch (_: Exception) {
-                        }
-                        delay(100)
-                    }
-                    false
-                } == true
-                if (!released && clientRef.get() === client) reconnectNow()
+            releaseTrackedClaim(clientRef.get())
+            if (!drained && inputClient != null && clientRef.get() === inputClient) {
+                abandonControl(inputClient)
+                trace("retired terminal: input acknowledgement uncertain; abandoned control client")
             }
-            ownedBlock = null
-            ownedSession = null
-            ownerClient = null
-            lastResize = null
             _state.update { st ->
                 st.copy(owning = false, released = st.view?.focusedBlock()?.id?.let { it in releasedBlocks } ?: false)
             }
         }
+    }
+
+    /** Called under ownership. A successful disown is preferable to any control reconnect. */
+    private suspend fun releaseTrackedClaim(client: RexClient?) {
+        val block = ownedBlock ?: return
+        val sid = ownedSession ?: return
+        val released = if (client == null) false else withTimeoutOrNull(2_500) {
+            repeat(2) {
+                try {
+                    client.call(
+                        "session.disown_block",
+                        JSONObject().put("session_id", sid).put("block_ids", JSONArray().put(block)),
+                        timeoutMs = 1_000,
+                    )
+                    return@withTimeoutOrNull true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: RexCallException) {
+                    // bad_request can also mean the client is not attached. It is NOT confirmation.
+                    if (e.code in setOf("not_found", "session_not_found")) return@withTimeoutOrNull true
+                } catch (_: Exception) {
+                }
+                delay(100)
+            }
+            false
+        } == true
+        if (!released) {
+            // Rex restores ownership on a resumed client. Never resume a client whose release was
+            // not confirmed. The server transfers ownership when it detects the lost connection.
+            abandonControl(client)
+            trace("retired pane $block: disown unconfirmed; discarded resume token")
+        }
+        ownedBlock = null
+        ownedSession = null
+        ownerClient = null
+        lastResize = null
+    }
+
+    private fun abandonControl(expected: RexClient?) {
+        val abandoned = synchronized(resumeLock) {
+            val current = clientRef.get()
+            if (expected != null && current !== expected) return
+            reconnectToken = null
+            abandonedClient = current
+            current
+        }
+        // An abort also handles a handshake still in progress.
+        abandoned?.abort()
+        retry.trySend(Unit)
     }
 
     fun setSize(cols: Int, rows: Int, cellWidthPx: Int, cellHeightPx: Int) {
@@ -661,6 +694,7 @@ class PocketSession(
     /** Queues [call] behind everything typed before it; the result completes once Rex has it. */
     private fun input(call: InputCall): CompletableDeferred<Unit> {
         if (clientRef.get() == null) throw NotReadyException("Not connected yet")
+        call.generation = inputGeneration.get()
         input.trySend(call)
         return call.done
     }
@@ -682,7 +716,7 @@ class PocketSession(
                 var length = first.data().length.toLong()
                 while (length < limit) {
                     val next = input.tryReceive().getOrNull() ?: break
-                    if (next.isWrite() && next.target() == first.target()) {
+                    if (next.generation == first.generation && next.isWrite() && next.target() == first.target()) {
                         batch += next
                         length += next.data().length
                     } else {
@@ -693,11 +727,15 @@ class PocketSession(
                 }
             }
             try {
-                if (first.isWrite()) {
-                    val text = if (batch.size == 1) first.data() else batch.joinToString("") { it.data() }
-                    client.writeTerminal(first.payload, text)
-                } else {
-                    client.call(first.method, first.payload)
+                inputDispatch.withLock {
+                    fun current() = first.generation == inputGeneration.get()
+                    if (!current()) throw NotReadyException("Terminal input was cancelled by navigation")
+                    if (first.isWrite()) {
+                        val text = if (batch.size == 1) first.data() else batch.joinToString("") { it.data() }
+                        client.writeTerminal(first.payload, text, ::current)
+                    } else {
+                        client.call(first.method, first.payload)
+                    }
                 }
                 batch.forEach { it.done.complete(Unit) }
             } catch (e: CancellationException) {
@@ -718,15 +756,22 @@ class PocketSession(
 
     private suspend fun runConnection() {
         val client = clientFactory()
-        clientRef.set(client)
+        val token = synchronized(resumeLock) {
+            abandonedClient = null
+            clientRef.set(client)
+            reconnectToken
+        }
         // The last failure stays on screen while the next attempt runs: a picker that only says
         // "connecting" while a tunnel is down gives no way to tell retrying from hanging.
         _state.update {
             it.copy(phase = Phase.Connecting, endpointLabel = endpoint.label())
         }
         try {
-            val welcome = client.connect(endpoint, reconnectToken)
-            reconnectToken = welcome.reconnectToken
+            val welcome = client.connect(endpoint, token)
+            synchronized(resumeLock) {
+                if (abandonedClient === client) throw ConnectionDroppedException("Client retired during handshake", null)
+                reconnectToken = welcome.reconnectToken
+            }
             // Events sent while the connection was down are lost, so every pane is read again.
             synchronized(statusLock) {
                 statusRead.clear()
@@ -773,18 +818,20 @@ class PocketSession(
             attached.value = false
             withContext(NonCancellable) {
                 try {
-                    disownQuietly()
+                    ownership.withLock { releaseTrackedClaim(client) }
                 } catch (_: Exception) {
+                    abandonControl(client)
                 }
             }
             client.close()
-            if (clientRef.get() === client) clientRef.set(null)
+            synchronized(resumeLock) {
+                if (clientRef.get() === client) clientRef.set(null)
+            }
             // Input typed for this connection is not replayed on the next one: the pane may be gone.
             while (true) {
                 val left = input.tryReceive().getOrNull() ?: break
                 left.done.completeExceptionally(ConnectionDroppedException("Connection dropped before the input was sent", null))
             }
-            ownedBlock = null
             lastResize = null
         }
     }
@@ -1196,37 +1243,24 @@ class PocketSession(
             markReleased()
             return
         }
-        try {
-            rpc(
-                "session.own_block",
-                JSONObject()
-                    .put("session_id", sid)
-                    .put("block_ids", JSONArray().put(block))
-                    .put("mode", "take"),
-            )
-        } catch (e: CancellationException) {
-            // Rex may have taken ownership even though its reply was cancelled.
-            ownedBlock = block
-            ownedSession = sid
-            ownerClient = _state.value.clientId
-            throw e
-        }
-        // A release can land while own_block is on its way; it wins, so the pane goes straight back.
+        val client = clientRef.get() ?: throw NotReadyException("Not connected yet")
+        // Record the claim before dispatch. A timeout or cancellation cannot prove that Rex did
+        // not process own_block; retirement must still attempt to disown this exact pane.
+        ownedBlock = block
+        ownedSession = sid
+        ownerClient = client.welcome?.clientId
+        client.call(
+            "session.own_block",
+            JSONObject()
+                .put("session_id", sid)
+                .put("block_ids", JSONArray().put(block))
+                .put("mode", "take"),
+        )
         if (block in releasedBlocks) {
-            rpc(
-                "session.disown_block",
-                JSONObject().put("session_id", sid).put("block_ids", JSONArray().put(block)),
-            )
-            ownedBlock = null
-            ownedSession = null
-            lastResize = null
+            releaseTrackedClaim(client)
             markReleased()
             return
         }
-        ownedBlock = block
-        ownedSession = sid
-        ownerClient = _state.value.clientId
-        // The new owner has to ask for its size again; Rex does not carry the old one over.
         lastResize = null
         markOwned()
     }
@@ -1351,18 +1385,7 @@ class PocketSession(
     }
 
     private suspend fun disownQuietly() {
-        val block = ownedBlock ?: return
-        val sid = ownedSession ?: return
-        val client = clientRef.get() ?: return
-        try {
-            client.call(
-                "session.disown_block",
-                JSONObject().put("session_id", sid).put("block_ids", JSONArray().put(block)),
-            )
-        } catch (_: Exception) {
-        }
-        ownedBlock = null
-        ownedSession = null
+        ownership.withLock { releaseTrackedClaim(clientRef.get()) }
     }
 
     /**
