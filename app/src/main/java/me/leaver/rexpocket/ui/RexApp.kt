@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,6 +48,9 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
     val route by model.route.collectAsState()
     val hosts by model.hosts.collectAsState()
     val pocket by model.pocket.collectAsState()
+    val hostStates by model.hostStates.collectAsState()
+    val selectedHostId by model.selectedHostId.collectAsState()
+    val terminalEpoch by model.terminalEpoch.collectAsState()
     val font by model.fontScale.collectAsState()
     val terminalTypeface by model.terminalTypeface.collectAsState()
     val terminalFont by model.terminalFont.collectAsState()
@@ -55,7 +59,7 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
     val tailscaleStatus by model.tailscaleStatus.collectAsState()
     val tailnetError by model.tailnetError.collectAsState()
     val opening by model.opening.collectAsState()
-    val tailnetPath by model.tailnetPath.collectAsState()
+    val tailnetPaths by model.tailnetPaths.collectAsState()
     val alerts by model.alerts.collectAsState()
     val designMode by model.designMode.collectAsState()
     val keyBarShift by model.keyBarShift.collectAsState()
@@ -108,12 +112,12 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
                 HomeScreen(
                     detail = detail,
                     hosts = hosts,
-                    connected = model.host,
-                    state = pocket,
+                    selectedHostId = selectedHostId,
+                    hostStates = hostStates,
                     tailscale = tailscale,
                     tailscaleStatus = tailscaleStatus,
                     tailnetError = tailnetError,
-                    tailnetPath = tailnetPath,
+                    tailnetPaths = tailnetPaths,
                     opening = opening,
                     cachedSessions = model::cachedSessions,
                     onConnect = { model.connect(it) },
@@ -146,7 +150,10 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
                 )
             }
             val term: @Composable (Boolean) -> Unit = { embedded ->
-                TermScreen(
+                // Bind callbacks and Compose state to this terminal, not a mutable selected host.
+                val epoch = terminalEpoch
+                val terminalHostId = selectedHostId
+                key(epoch) { TermScreen(
                     embedded = embedded,
                     keyBarWithKeyboard = keyBar,
                     keyBarShift = keyBarShift,
@@ -155,18 +162,18 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
                     fontScale = font,
                     terminalTypeface = terminalTypeface,
                     onFont = model::setFont,
-                    onBack = model::showHome,
-                    onOpenSession = model::openSession,
-                    watchPane = model::watchPane,
-                    onRetry = model::retryNow,
-                    onDismissNotice = model::dismissNotice,
-                    onAct = model::act,
+                    onBack = { model.showHome(epoch) },
+                    onOpenSession = { model.openSession(epoch, it) },
+                    watchPane = { model.watchPane(epoch, it) },
+                    onRetry = { terminalHostId?.let(model::retryNow) },
+                    onDismissNotice = { model.dismissNotice(epoch, it) },
+                    onAct = { model.act(epoch, it) },
                     upload = upload,
-                    onAttach = model::attachUpload,
-                    onCancelUpload = model::cancelUpload,
-                    onDismissUpload = model::dismissUpload,
-                    onRetryUpload = model::retryUpload,
-                )
+                    onAttach = { model.attachUpload(epoch, it) },
+                    onCancelUpload = { model.cancelUpload(epoch) },
+                    onDismissUpload = { model.dismissUpload(epoch) },
+                    onRetryUpload = { model.retryUpload(epoch) },
+                ) }
             }
             when (layoutFor(window, hasHosts = hosts.isNotEmpty(), terminalOpen = route == Route.Term)) {
                 WindowLayout.ListDetail -> BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -228,17 +235,18 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
                 },
             )
         }
-        val sshHost = model.host
-        val sshProblem = pocket.problem
-        if (sshHost != null && sshHost.viaSsh && sshProblem != null &&
-            (sshProblem.trouble == Trouble.SshHostKeyUnknown || sshProblem.trouble == Trouble.SshHostKeyChanged)
-        ) {
+        val sshHost = hosts.firstOrNull { h ->
+            val trouble = hostStates[h.id]?.problem?.trouble
+            h.viaSsh && (trouble == Trouble.SshHostKeyUnknown || trouble == Trouble.SshHostKeyChanged)
+        }
+        val sshProblem = sshHost?.let { hostStates[it.id]?.problem }
+        if (sshHost != null && sshProblem != null) {
             SshHostKeyDialog(
                 host = sshHost,
                 changed = sshProblem.trouble == Trouble.SshHostKeyChanged,
                 fingerprint = sshProblem.detail.orEmpty(),
-                onTrust = { fingerprint -> model.trustSshHostKey(fingerprint) },
-                onCancel = { model.disconnect() },
+                onTrust = { fingerprint -> model.trustSshHostKey(sshHost.id, fingerprint) },
+                onCancel = { model.disconnect(sshHost.id) },
             )
         }
     }

@@ -37,6 +37,52 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class CloseOwnedPaneTest {
     @Test
+    fun twoHostsKeepTheirControlConnectionsWhenSwitchingTerminal() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true).use { first ->
+            FakeRexForClose(sendBlockClosedEvent = true).use { second ->
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val a = PocketSession(first.endpoint)
+                val b = PocketSession(second.endpoint)
+                try {
+                    a.start(scope)
+                    b.start(scope)
+                    withTimeout(5_000) {
+                        a.state.first { it.phase == Phase.Live }
+                        b.state.first { it.phase == Phase.Live }
+                    }
+                    val watchA = scope.launch { a.watchPane("block:1").collect { } }
+                    withTimeout(5_000) {
+                        while (first.ownerOf("block:1") != "client:test" || !first.hasOpenDataStream()) delay(20)
+                    }
+                    assertNull(second.ownerOf("block:1"))
+                    watchA.cancel()
+                    watchA.join()
+                    a.deactivateTerminal()
+                    assertNull(first.ownerOf("block:1"))
+                    assertEquals(Phase.Live, a.state.value.phase)
+
+                    val watchB = scope.launch { b.watchPane("block:1").collect { } }
+                    withTimeout(5_000) {
+                        while (second.ownerOf("block:1") != "client:test" || !second.hasOpenDataStream()) delay(20)
+                    }
+                    assertNull(first.ownerOf("block:1"))
+                    assertEquals(Phase.Live, a.state.value.phase)
+                    assertEquals(Phase.Live, b.state.value.phase)
+                    watchB.cancel()
+                    watchB.join()
+                    b.deactivateTerminal()
+                    assertNull(second.ownerOf("block:1"))
+                    assertEquals(Phase.Live, b.state.value.phase)
+                } finally {
+                    a.stop()
+                    b.stop()
+                    scope.cancel()
+                }
+            }
+        }
+    }
+
+    @Test
     fun readsDirectoriesForUnopenedTabsEvenWhenTheShellReportsNoPwd() = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = false,

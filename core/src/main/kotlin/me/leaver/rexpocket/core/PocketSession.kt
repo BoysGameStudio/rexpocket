@@ -215,10 +215,13 @@ class PocketSession(
                             problem = e.toProblem(),
                         )
                     }
+                    // A wrong key or an unconfirmed host key stays wrong until the person changes it.
+                    if (e.isFatalConnectionProblem()) {
+                        _state.update { it.copy(phase = Phase.Failed) }
+                        break
+                    }
                     val woken = withTimeoutOrNull(backoff) { retry.receive() } != null
                     backoff = if (woken) MIN_BACKOFF_MS else (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
-                    // A wrong key or an unconfirmed host key stays wrong until the person changes it.
-                    if (e.isFatalConnectionProblem()) break
                 }
             }
         }
@@ -308,6 +311,23 @@ class PocketSession(
         if (job != null) withTimeoutOrNull(4_000) { job.join() }
         clientRef.getAndSet(null)?.close()
         _state.update { it.copy(phase = Phase.Idle, resumed = false) }
+    }
+
+    /**
+     * Called after the terminal collector stops, without closing the control socket.
+     * Unlike Release, navigating away does not mark a pane as explicitly released.
+     */
+    suspend fun deactivateTerminal() {
+        ownership.withLock {
+            withTimeoutOrNull(2_000) { disownQuietly() }
+            ownedBlock = null
+            ownedSession = null
+            ownerClient = null
+            lastResize = null
+            _state.update { st ->
+                st.copy(owning = false, released = st.view?.focusedBlock()?.id?.let { it in releasedBlocks } ?: false)
+            }
+        }
     }
 
     fun setSize(cols: Int, rows: Int, cellWidthPx: Int, cellHeightPx: Int) {
@@ -673,8 +693,21 @@ class PocketSession(
             val welcome = client.connect(endpoint, reconnectToken)
             reconnectToken = welcome.reconnectToken
             // Events sent while the connection was down are lost, so every pane is read again.
-            statusRead.clear()
-            _state.update { it.copy(clientId = welcome.clientId, resumed = welcome.resumed) }
+            synchronized(statusLock) {
+                statusRead.clear()
+                statusRecords.clear()
+                pwds.clear()
+                processCwds.clear()
+                processHomes.clear()
+                foregrounds.clear()
+                titleOf.clear()
+                reportedDuringRead.clear()
+                _state.update {
+                    it.copy(clientId = welcome.clientId, resumed = welcome.resumed,
+                        view = null, views = emptyMap(), blockStatus = emptyMap(),
+                        directories = emptyMap(), programs = emptyMap(), titles = emptyMap())
+                }
+            }
             coroutineScope {
                 launch {
                     client.events.collect { event ->
@@ -1127,13 +1160,21 @@ class PocketSession(
             markReleased()
             return
         }
-        rpc(
-            "session.own_block",
-            JSONObject()
-                .put("session_id", sid)
-                .put("block_ids", JSONArray().put(block))
-                .put("mode", "take"),
-        )
+        try {
+            rpc(
+                "session.own_block",
+                JSONObject()
+                    .put("session_id", sid)
+                    .put("block_ids", JSONArray().put(block))
+                    .put("mode", "take"),
+            )
+        } catch (e: CancellationException) {
+            // Rex may have taken ownership even though its reply was cancelled.
+            ownedBlock = block
+            ownedSession = sid
+            ownerClient = _state.value.clientId
+            throw e
+        }
         // A release can land while own_block is on its way; it wins, so the pane goes straight back.
         if (block in releasedBlocks) {
             rpc(

@@ -78,14 +78,16 @@ object Alerts {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
         ) {
-            NotificationManagerCompat.from(context).notify(alert.target.blockId, ATTENTION_ID, notification)
+            NotificationManagerCompat.from(context).notify(notificationTag(alert.target.hostId, alert.target.blockId), ATTENTION_ID, notification)
         }
     }
 
     /** The pane no longer waits, or the person went to it: its alert has said what it had to. */
-    fun settle(context: Context, blockId: String) {
-        NotificationManagerCompat.from(context).cancel(blockId, ATTENTION_ID)
+    fun settle(context: Context, hostId: String, blockId: String) {
+        NotificationManagerCompat.from(context).cancel(notificationTag(hostId, blockId), ATTENTION_ID)
     }
+
+    private fun notificationTag(hostId: String, blockId: String): String = "$hostId/$blockId"
 
     /** The pane an alert's intent names, once; null for anything this process did not issue. */
     fun consume(intent: Intent?): AlertTarget? {
