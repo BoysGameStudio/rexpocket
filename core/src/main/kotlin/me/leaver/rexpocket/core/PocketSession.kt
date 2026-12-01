@@ -134,17 +134,17 @@ class PocketSession(
     // Serialize structural snapshots and event application on this host only. Other hosts have
     // independent locks. A delayed attach/view cannot resurrect a session removed by an event.
     private val structure = Mutex()
-    private val viewSequences = mutableMapOf<String, Long>()
+    private val attachSequences = mutableMapOf<String, Long>()
     private var listSequence: Long? = null
 
     private fun covered(sid: String, seq: Long?, membership: Boolean = false): Boolean {
         if (seq == null) return false
-        return (viewSequences[sid]?.let { seq <= it } == true) ||
+        return (attachSequences[sid]?.let { seq <= it } == true) ||
             (membership && listSequence?.let { seq <= it } == true)
     }
 
-    private fun rememberViewSequence(sid: String, seq: Long?) {
-        if (seq != null) viewSequences[sid] = maxOf(viewSequences[sid] ?: Long.MIN_VALUE, seq)
+    private fun rememberAttachSequence(sid: String, seq: Long?) {
+        if (seq != null) attachSequences[sid] = maxOf(attachSequences[sid] ?: Long.MIN_VALUE, seq)
     }
 
     /**
@@ -507,14 +507,14 @@ class PocketSession(
             if (fromRex.sessionId != sessionId) throw NotReadyException("Rex returned a different session")
             val previous = state.value.views[sessionId]
             // Do not force an older attach view back over a newer accepted view.
-            val older = reply.sequence?.let { seq -> viewSequences[sessionId]?.let { seq < it } } == true
+            val older = reply.sequence?.let { seq -> attachSequences[sessionId]?.let { seq < it } } == true
             val view = if (previous != null && (older || fromRex.revision < previous.revision)) previous else fromRex
             if (older && previous == null) throw NotReadyException("Session changed while attaching")
             val pane = view.paneToShow(rememberedBlock ?: places[sessionId], windowId)
             if (pane != null) places[sessionId] = pane.id
             val placed = view.placedAt(places[sessionId])
             val removed = previous?.allBlocks()?.map { it.id }.orEmpty()
-            rememberViewSequence(sessionId, reply.sequence)
+            rememberAttachSequence(sessionId, reply.sequence)
             preferred = sessionId
             _state.update {
                 it.copy(
@@ -658,9 +658,8 @@ class PocketSession(
         val client = liveClient()
         structure.withLock {
             requireCurrent(client)
-            val reply = mutationCall(client, "session.destroy", JSONObject().put("session_id", sid))
+            mutationCall(client, "session.destroy", JSONObject().put("session_id", sid))
             requireCurrent(client)
-            rememberViewSequence(sid, reply.sequence)
             dropSession(sid)
         }
         // Its blocks are gone with it; never clear a claim belonging to another session.
@@ -900,7 +899,7 @@ class PocketSession(
             // The previous runner has stopped, but an old UI request may still be unwinding.
             // Reset structural ordering under the same lock used to commit snapshots.
             structure.withLock {
-                viewSequences.clear()
+                attachSequences.clear()
                 listSequence = null
             }
             // Events sent while the connection was down are lost, so every pane is read again.
@@ -938,7 +937,9 @@ class PocketSession(
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            note(e.toProblem())
+                            // A failed structural update cannot leave the monitor live with an
+                            // indefinitely stale view. Reconnect and obtain a fresh snapshot.
+                            throw ConnectionDroppedException("Event reconciliation failed: ${e.message}", e)
                         }
                     }
                 }
@@ -1003,7 +1004,7 @@ class PocketSession(
         }
         preferred = active
         listSequence = reply.sequence
-        if (view != null) rememberViewSequence(view.sessionId, reply.sequence)
+        if (view != null) rememberAttachSequence(view.sessionId, reply.sequence)
         return reply.sequence
     }
 
@@ -1013,21 +1014,17 @@ class PocketSession(
      * with a second of round trip held the whole app at *Connecting* for a second per session.
      * session.view neither attaches nor moves the desktop's focus.
      */
-    private val viewLimiter = Semaphore(4)
-
-    private suspend fun loadSessionViews(ids: List<String>, skip: String? = null) = coroutineScope {
+    private suspend fun loadSessionViews(ids: List<String>, skip: String? = null) {
+        // The structure lock serializes snapshots within a host. Do not queue every view in
+        // front of a user opening a pane. Different hosts still load concurrently.
         for (id in ids) {
             if (id == skip) continue
-            launch {
-                viewLimiter.withPermit {
-                    try {
-                        refreshView(id)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        trace("view $id unavailable: ${e.message}")
-                    }
-                }
+            try {
+                refreshView(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                trace("view $id unavailable: ${e.message}")
             }
         }
     }
@@ -1040,7 +1037,6 @@ class PocketSession(
                 val id = session.optNullableString("session_id") ?: return
                 if (covered(id, seq, membership = true)) return
                 val label = session.optNullableString("label") ?: shortId(id)
-                rememberViewSequence(id, seq)
                 _state.update { it.copy(sessions = mergeSession(it.sessions, ListedSession(id, label))) }
                 refreshViewLocked(client, id)
             }
@@ -1049,7 +1045,6 @@ class PocketSession(
                     ?: event.optNullableString("session_id")
                     ?: return
                 if (!covered(id, seq, membership = true)) {
-                    rememberViewSequence(id, seq)
                     dropSession(id)
                 }
             }
@@ -1075,23 +1070,15 @@ class PocketSession(
             return
         }
         if (covered(sid, seq, membership = type == "session_destroyed" || type == "session_label_changed")) return
-        rememberViewSequence(sid, seq)
         when (type) {
             "session_view_changed" -> {
                 val revision = payload.optLong("revision")
                 val known = _state.value.views[sid]?.revision ?: -1
                 if (revision > known) refreshViewLocked(client, sid)
             }
-            "session_label_changed" -> {
-                val label = payload.optNullableString("label") ?: return
-                _state.update {
-                    it.copy(
-                        sessions = it.sessions.map { s -> if (s.id == sid) s.copy(label = label) else s },
-                        view = if (it.view?.sessionId == sid) it.view.copy(label = label) else it.view,
-                        views = it.views[sid]?.let { view -> it.views + (sid to view.copy(label = label)) } ?: it.views,
-                    )
-                }
-            }
+            // A queued label event can precede a view we already hold. Ask for the current
+            // view instead of overwriting its label with that event's older payload.
+            "session_label_changed" -> refreshViewLocked(client, sid)
             "session_destroyed" -> dropSession(sid)
             "block_closed" -> {
                 val closed = payload.optNullableString("block_id") ?: event.optNullableString("block_id")
@@ -1209,6 +1196,7 @@ class PocketSession(
 
     private fun dropSession(id: String) {
         val removed = _state.value.views[id]?.allBlocks()?.map { it.id }.orEmpty()
+        attachSequences.remove(id)
         _state.update {
             val rest = it.sessions.filter { s -> s.id != id }
             val view = if (it.view?.sessionId == id) null else it.view
@@ -1224,15 +1212,14 @@ class PocketSession(
     }
 
     private suspend fun refreshSessionListLocked(client: RexClient) {
-        val reply = client.callWithSequence("session.list", null)
+        // attach_all explicitly documents the response sequence as the membership snapshot
+        // watermark. It preserves existing individual attachments.
+        val reply = client.callWithSequence("session.attach_all", JSONObject().put("event_scope", "all"))
         requireCurrent(client)
         val sessions = parseSessions(reply.payload.optJSONArray("sessions"))
         val ids = sessions.map { it.id }.toSet()
         val oldIds = _state.value.sessions.map { it.id }
-        oldIds.filter { it !in ids }.forEach { id ->
-            rememberViewSequence(id, reply.sequence)
-            dropSession(id)
-        }
+        oldIds.filter { it !in ids }.forEach(::dropSession)
         listSequence = reply.sequence?.let { maxOf(listSequence ?: Long.MIN_VALUE, it) } ?: listSequence
         _state.update { st ->
             val labels = sessions.associate { it.id to it.label }
@@ -1252,8 +1239,8 @@ class PocketSession(
     }
 
     private suspend fun refreshViewLocked(client: RexClient, sid: String) {
-        val reply = try {
-            client.callWithSequence("session.view", JSONObject().put("session_id", sid))
+        val viewPayload = try {
+            client.call("session.view", JSONObject().put("session_id", sid))
         } catch (e: RexCallException) {
             if (e.code == "session_not_found" || e.code == "not_found") {
                 requireCurrent(client)
@@ -1264,10 +1251,8 @@ class PocketSession(
             throw e
         }
         requireCurrent(client)
-        val view = parseView(reply.payload)
+        val view = parseView(viewPayload)
         if (view.sessionId != sid || state.value.sessions.none { it.id == sid }) return
-        if (reply.sequence?.let { seq -> viewSequences[sid]?.let { seq < it } } == true) return
-        rememberViewSequence(sid, reply.sequence)
         applyView(view)
     }
 
@@ -1284,6 +1269,9 @@ class PocketSession(
 
     private fun applyView(fromRex: SessionView) {
         if (fromRex.sessionId.isEmpty()) return
+        val previous = state.value.views[fromRex.sessionId]
+        if (previous != null && fromRex.revision < previous.revision) return
+        if (state.value.sessions.none { it.id == fromRex.sessionId }) return
         if (fromRex.allBlocks().any { it.id !in statusRead }) statusWake.trySend(Unit)
         // A pane the phone was on that has closed gives the place back to Rex's choice.
         val place = places[fromRex.sessionId]
@@ -1317,7 +1305,11 @@ class PocketSession(
         while (true) {
             // A data connection needs a ticket from the control connection: while that one is down,
             // asking for a pane only spins. This waits for it to come back.
-            val live = _state.first { it.phase == Phase.Live }
+            val live = _state.first {
+                it.phase == Phase.Live && (it.activeSessionId == null ||
+                    targetSession?.let { sid -> it.activeSessionId != sid } == true ||
+                    it.view?.sessionId == it.activeSessionId)
+            }
             val sid = live.activeSessionId
             if (targetSession != null && sid != targetSession) return@flow
             if (sid == null) {
@@ -1625,6 +1617,10 @@ class PocketSession(
     private suspend fun statusLoop() {
         while (true) {
             combine(active, watching) { visible, watched -> visible || watched }.first { it }
+            // Retry missing views as well as missing status reads. An initial view failure
+            // must not leave a host's session absent until the next reconnect.
+            val missing = _state.value.let { st -> st.sessions.map { it.id }.filter { it !in st.views } }
+            if (missing.isNotEmpty()) loadSessionViews(missing)
             val state = _state.value
             val shown = state.view?.sessionId
             // The shown session first: those are the panes a person is about to look at.
