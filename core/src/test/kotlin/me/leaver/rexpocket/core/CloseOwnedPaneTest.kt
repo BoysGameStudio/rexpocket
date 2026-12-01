@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -108,6 +109,105 @@ class CloseOwnedPaneTest {
                 }
                 assertEquals("session:1", state.activeSessionId)
                 assertEquals("new label", state.view?.label)
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun attachUsesItsSnapshotWatermarkAndRefreshesNewerLayoutEvents() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, sequencedAttachEvents = true).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                session.openSession("session:1")
+                val state = withTimeout(5_000) {
+                    session.state.first { it.view?.label == "after attach" }
+                }
+                assertEquals("session:1", state.activeSessionId)
+                assertEquals(listOf("session:1"), state.sessions.map { it.id })
+                assertEquals(Phase.Live, state.phase)
+                assertEquals(1, rex.controlConnectionCount.get())
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun destroyDuringInitialViewReadDoesNotResurrectUnopenedSession() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, holdViewForSession = "session:2",
+            initialSessions = linkedMapOf("session:1" to listOf("block:1"),
+                "session:2" to listOf("block:2"))).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                val reply = withTimeout(5_000) { rex.heldViewReply.await() }
+                rex.destroyUnopenedSession("session:2")
+                reply()
+                val state = withTimeout(5_000) {
+                    session.state.first { it.sessions.none { listed -> listed.id == "session:2" } }
+                }
+                assertFalse(state.views.containsKey("session:2"))
+                assertEquals("session:1", state.activeSessionId)
+                // The delayed initial view has completed; later status sweeps must not recreate it.
+                delay(100)
+                assertFalse(session.state.value.views.containsKey("session:2"))
+                assertEquals(1, rex.controlConnectionCount.get())
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun retiringLayoutReleasesImplicitClaimsWithoutDisconnectingControl() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                session.newWindow()
+                assertEquals("client:test", rex.ownerOf("block:implicit"))
+                session.deactivateTerminal()
+                assertNull(rex.ownerOf("block:implicit"))
+                assertTrue("session:1" in rex.wholeSessionDisowns)
+                assertEquals(Phase.Live, session.state.value.phase)
+                assertEquals(1, rex.controlConnectionCount.get())
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun cancelledLayoutMutationNeverResumesAnUncertainClient() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, holdLayoutReply = true).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                val action = scope.launch { session.newWindow() }
+                withTimeout(5_000) { rex.layoutArrived.await() }
+                action.cancelAndJoin()
+                withTimeout(8_000) {
+                    while (rex.helloTokens.size < 2 || session.state.value.phase != Phase.Live) delay(20)
+                }
+                assertEquals(listOf("", ""), rex.helloTokens.take(2))
+                assertFalse(session.state.value.owning)
+                // The fake deliberately keeps its owner map on transport loss. Only the
+                // no-resume invariant is asserted here, not real-server release latency.
             } finally {
                 session.stop()
                 scope.cancel()
@@ -516,6 +616,9 @@ private class FakeRexForClose(
     private val processEventBeforeReply: JSONObject? = null,
     private val holdFirstWrite: Boolean = false,
     private val sequencedBootstrapEvents: Boolean = false,
+    private val sequencedAttachEvents: Boolean = false,
+    private val holdViewForSession: String? = null,
+    private val holdLayoutReply: Boolean = false,
 ) : AutoCloseable {
     private val server = MockWebServer()
     private val sessionOrder = CopyOnWriteArrayList(initialSessions.keys)
@@ -523,6 +626,7 @@ private class FakeRexForClose(
         for ((sid, blocks) in initialSessions) put(sid, CopyOnWriteArrayList(blocks))
     }
     private val owners = ConcurrentHashMap<String, String>()
+    private val labels = ConcurrentHashMap<String, String>()
     private val revision = AtomicLong(1)
     private val dataSockets = CopyOnWriteArrayList<WebSocket>()
     private val controlSockets = CopyOnWriteArrayList<WebSocket>()
@@ -538,6 +642,9 @@ private class FakeRexForClose(
     val sessionNotFoundViews = CopyOnWriteArrayList<String>()
     val writeCalls = CopyOnWriteArrayList<String>()
     val heldWriteReply = CompletableDeferred<() -> Unit>()
+    val heldViewReply = CompletableDeferred<() -> Unit>()
+    val layoutArrived = CompletableDeferred<Unit>()
+    val wholeSessionDisowns = CopyOnWriteArrayList<String>()
 
     private val ticket = ByteArray(16) { (it + 1).toByte() }
     private val ticketText = Base64.getUrlEncoder().withoutPadding().encodeToString(ticket)
@@ -548,6 +655,16 @@ private class FakeRexForClose(
     fun ownerOf(blockId: String): String? = owners[blockId]
 
     fun hasOpenDataStream(): Boolean = dataSockets.isNotEmpty()
+
+    fun destroyUnopenedSession(sid: String) {
+        destroyedSessions += sid
+        liveBlocks[sid].orEmpty().forEach { owners.remove(it) }
+        controlSockets.forEach {
+            it.send(JSONObject().put("type", "event").put("seq", 20)
+                .put("payload", JSONObject().put("type", "session_destroyed")
+                    .put("payload", JSONObject().put("session_id", sid))).toString())
+        }
+    }
 
     fun reportProgramStatus(sid: String, block: String, state: String) {
         val event = JSONObject().put("block_id", block).put("name", "program_status_changed")
@@ -617,16 +734,19 @@ private class FakeRexForClose(
                 val sessions = JSONArray()
                 for (sid in sessionOrder) {
                     if (sid !in destroyedSessions) {
-                        sessions.put(JSONObject().put("session_id", sid).put("label", sid))
+                        sessions.put(JSONObject().put("session_id", sid).put("label", labels[sid] ?: sid))
                     }
                 }
                 val first = sessionOrder.first { it !in destroyedSessions }
+                val snapshot = viewJson(first)
                 if (sequencedBootstrapEvents) {
                     // Both events arrive before the snapshot: one is already represented by the
                     // snapshot, one describes a change after the snapshot was taken.
                     webSocket.send(JSONObject().put("type", "event").put("seq", 4)
                         .put("payload", JSONObject().put("type", "session_destroyed")
                             .put("payload", JSONObject().put("session_id", first))).toString())
+                    labels[first] = "new label"
+                    revision.incrementAndGet()
                     webSocket.send(JSONObject(sessionEvent(first, "session_label_changed",
                         JSONObject().put("label", "new label"))).put("seq", 6).toString())
                 }
@@ -635,7 +755,7 @@ private class FakeRexForClose(
                         id,
                         JSONObject()
                             .put("attach_all", JSONObject().put("sessions", sessions))
-                            .put("selected_session", JSONObject().put("view", viewJson(first))),
+                            .put("selected_session", JSONObject().put("view", snapshot)),
                         seq = if (sequencedBootstrapEvents) 5 else 0,
                     ),
                 )
@@ -645,8 +765,28 @@ private class FakeRexForClose(
                 if (sid in destroyedSessions || !liveBlocks.containsKey(sid)) {
                     webSocket.send(error(id, "session_not_found", 404, "session $sid not found"))
                 } else {
-                    webSocket.send(response(id, JSONObject().put("view", viewJson(sid))))
+                    val snapshot = viewJson(sid)
+                    if (sequencedAttachEvents) {
+                        // Stale destroy precedes the attach watermark; the current session
+                        // exists. The label change follows it and must refresh the view.
+                        webSocket.send(JSONObject().put("type", "event").put("seq", 10)
+                            .put("payload", JSONObject().put("type", "session_destroyed")
+                                .put("payload", JSONObject().put("session_id", sid))).toString())
+                        labels[sid] = "after attach"
+                        revision.incrementAndGet()
+                        webSocket.send(JSONObject(sessionEvent(sid, "session_label_changed",
+                            JSONObject().put("label", "after attach"))).put("seq", 12).toString())
+                    }
+                    webSocket.send(response(id, JSONObject().put("view", snapshot),
+                        seq = if (sequencedAttachEvents) 11 else 0))
                 }
+            }
+            "session.attach_all", "session.list" -> {
+                val sessions = JSONArray()
+                sessionOrder.filter { it !in destroyedSessions }.forEach { sid ->
+                    sessions.put(JSONObject().put("session_id", sid).put("label", labels[sid] ?: sid))
+                }
+                webSocket.send(response(id, JSONObject().put("sessions", sessions), seq = 20))
             }
             "session.list_blocks" -> {
                 val sid = payload.optString("session_id")
@@ -664,7 +804,24 @@ private class FakeRexForClose(
                     sessionNotFoundViews += sid
                     webSocket.send(error(id, "session_not_found", 404, "session $sid not found"))
                 } else {
-                    webSocket.send(response(id, viewJson(sid)))
+                    val reply = response(id, viewJson(sid))
+                    if (sid != holdViewForSession || !heldViewReply.complete { webSocket.send(reply); Unit }) {
+                        webSocket.send(reply)
+                    }
+                }
+            }
+            "session.new_window", "session.new_split" -> {
+                val sid = payload.getString("session_id")
+                val block = "block:implicit"
+                val blocks = liveBlocks.getValue(sid)
+                if (block !in blocks) blocks += block
+                revision.incrementAndGet()
+                // Deliberate conservative fault injection: ownership may be assigned to the
+                // caller before the layout reply is observed. Do not assume Rex always does this.
+                owners[block] = "client:test"
+                layoutArrived.complete(Unit)
+                if (!holdLayoutReply) {
+                    webSocket.send(response(id, JSONObject().put("block_ids", JSONArray().put(block))))
                 }
             }
             "session.destroy" -> {
@@ -718,7 +875,11 @@ private class FakeRexForClose(
             "session.disown_block" -> {
                 val sid = payload.getString("session_id")
                 val blocks = liveBlocks[sid].orEmpty()
-                val ids = payload.optJSONArray("block_ids") ?: JSONArray()
+                val requested = payload.optJSONArray("block_ids")
+                val ids = if (requested == null || requested.length() == 0) {
+                    wholeSessionDisowns += sid
+                    JSONArray(blocks.filter { owners[it] == "client:test" })
+                } else requested
                 for (i in 0 until ids.length()) {
                     val blockId = ids.getString(i)
                     disownCalls += blockId
@@ -805,7 +966,7 @@ private class FakeRexForClose(
         return JSONObject()
             .put("revision", revision.get())
             .put("session_id", sid)
-            .put("label", sid)
+            .put("label", labels[sid] ?: sid)
             .put("active_window_id", "win:1")
             .put("windows", JSONArray().put(window))
     }
