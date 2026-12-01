@@ -1,12 +1,12 @@
-# Multi-host review record — HOLD (2026-12-01)
+# Multi-host review record — SOURCE GATE PASS FOR CI (2026-12-01)
 
 ## Scope and build gate
 
 - Previously CI-tested feature baseline: `257f496eb98806c78b75ac08b1d853563930dd89`.
 - Upstream inspected: `leizhiyuan/rexpocket@1e6fae17c35f32242ebf3151551372a89088a959` (0.1.13 baseline).
-- Code candidate reviewed: `de09b66c8e450a289466fd85bedf52690843de27`.
-- Changes remain on `review/multi-host-monitoring`, which does not trigger the feature branch's CI.
-- **No promotion, compilation, test execution, or APK build of this candidate has been authorized.** The green CI result of the earlier feature baseline does not cover it.
+- Code candidate reviewed: `809d5e6510eb62575338a8256474d88af546410f` (all source and test files fixed at this commit).
+- Source review was performed on `review/multi-host-monitoring`, with zero automatic CI runs on that branch.
+- **The source gate now authorizes only CI on this exact code candidate.** No new tests or compilation were executed during review. The green CI result of the earlier feature baseline does not cover this candidate.
 
 ## Static/protocol review and corrections
 
@@ -44,11 +44,24 @@ Additional cases in the continuation:
 
 The fake server now updates its actual label and revision for snapshot ordering tests, supports whole-session disown, and can hold replies for deterministic races. The implicit ownership test is a conservative fault injection, not a claim that every Rex layout mutation grants ownership. The fake does not model remote owner transfer latency on disconnect.
 
-## Residual pre-build review blockers (narrowed)
+## Final closure and cross-review
 
-1. **Cross-session server scripting:** the current key path marks the target session dirty. Rex Lua bindings can execute layout operations outside that session, including changing attachment state. Establish a bounded way to account for all claims of this client in such cases, or explicitly restrict and justify the supported scripting scope. Do not claim a global server-side single-owner invariant for arbitrary Lua until this is addressed.
-2. **Process-wide owner lifetime:** the teardown barrier covers reopening after the previous ViewModel's onCleared, not two simultaneously alive Activity owners. Verify/enforce a single owner before starting control connections and the embedded tailnet; do not assume singleTop alone excludes another Activity instance.
-3. **Final review of those changes and supported server versions:** the current public Rex docs establish snapshot, disown and failed-bootstrap semantics, but the application's supported API revision and real-server method behavior still need compatibility review. No Kotlin compile or test run has occurred in this review.
+1. Cross-session Lua ownership: mark every forwarded key as potentially scripting, independently of its handled flag. During retirement, use a fresh server session list; detach other sessions and disown all claims in the retained session. Preserve the global subscription. The sweep has a 5-second total budget and a 128-session cap. Missing methods, malformed IDs, timeouts or failed acknowledgement cause only that host to abandon its old control client and token. Scope is the claims of this RexPocket control client from completed calls. Independently running user Lua scripts, other clients, and remote network-partition detection are not controllable by this application.
+2. Process owner: MainActivity uses singleTask plus a process-local identity gate before lazy ViewModel access. Rejected instances do not render a second UI or start connections. Release is identity-checked; the prior owner teardown barrier also covers normal finish/reopen. Removing the implicit composable ViewModel default prevents an accidental second owner from the root UI. Separate installed packages (official and preview) are independent apps.
+3. Compatibility: preserve upstream control revision request 7 / minimum 0 and upload revision 11. The existing session.list, attach, bootstrap, view, own and disown methods remain the primary path. Missing optional detach/list_blocks support falls back to a fresh control client when release is uncertain; failed structural event reconciliation obtains a new bootstrap. Sequence comparison is restricted to documented subscription snapshots; absent sequence fields do not trigger a fabricated watermark. program_status_removed is additive. This is source-level compatibility review, not a tested guarantee for every Rex server release.
+4. Additional concrete issue found during final review: a desktop takeover leaves the phone in Rex's claim queue. The client now explicitly disowns that claim, checks the control client and claim epoch before acting on a delayed owner probe, and revalidates the target after cleanup. The fake server models queued claims separately from the current owner.
+5. Locks and lifecycle: structural reconciliation may acquire ownership; ownership paths do not acquire structure while holding ownership. Input dispatch may acquire ownership; terminal retirement drains input before acquiring ownership. The terminal coordinator cancels/joins producer and actions before release, and guards late collector disposal. Reviewed host-key, upload, notification and selected-terminal callback identity paths again. No merge conflict markers found in inspected changed files. The master/upstream baseline remains 0.1.13 (versionCode 38); the preview application ID and updater isolation remain unchanged.
+
+Additional regression cases in this final continuation (not executed):
+- Cross-session Lua claim release with healthy control and subsequent Agent event.
+- Missing detach method abandons the old resume token.
+- Removed program record cannot reappear from a pending status snapshot.
+- Desktop takeover and later desktop release cannot restore the retired phone claim.
+- Activity gate refuses a concurrent owner; stale owner destruction cannot release a replacement.
+
+The regression suite now has 24 additional @Test methods relative to the previously CI-tested feature baseline, across five test files. This count is source inspection, not a test execution count or coverage percentage.
+
+**Source review disposition: PASS FOR CI.** The previously documented source blockers have been addressed within the above scope. Allow the isolated preview workflow on the reviewed SHA (or a documentation-only descendant). Do not treat this as compiled or real-device acceptance. The ordinary task and process lifetime limitations remain unchanged.
 
 ## Verification still required after source review approval
 
@@ -60,4 +73,4 @@ References:
 
 ## Acceptance policy
 
-Close the residual source-review blockers, then repeat the review of the exact candidate SHA before the first build/test run. Any subsequent code change invalidates the review of the changed paths. Static review, compiled tests, and real-device acceptance are separate gates. Do not submit an upstream PR until the feature is verified.
+Only promote the exact reviewed code or a documentation-only descendant to the CI-enabled feature branch. A subsequent code change invalidates the source review of the changed paths. Compile/test/lint/package results and real-device acceptance remain independent gates. Do not submit an upstream PR or publish a release until verification is complete.

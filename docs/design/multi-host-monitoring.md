@@ -19,6 +19,12 @@ connected again. A host failure does not intentionally stop another host.
   failure is retried; if release cannot be confirmed, the affected control client
   is abandoned without reusing its reconnect token. This is a fail-closed client
   policy, not a guarantee about when the remote server detects transport loss.
+  After forwarded keys that may execute Lua, a bounded server-wide session cleanup
+  retires this client's extra attachments and claims; an unsupported or failed
+  sweep falls back to a fresh control client. Independently running server scripts
+  are outside this client's ownership guarantee.
+- A process-local Activity admission gate and a prior-owner teardown barrier
+  prevent a second Activity from starting a second set of host connections.
 - Background alerts retain all monitored control connections with the existing
   foreground service while the Android process remains alive. Android may still
   terminate the process, and force-stop is not supported as a monitoring state.
@@ -27,7 +33,7 @@ connected again. A host failure does not intentionally stop another host.
 
 The `review/multi-host-monitoring` branch is intentionally excluded from automatic
 preview builds. Do not promote it to the CI-enabled feature branch until the
-static/protocol review is accepted. See [the review record](multi-host-review.md).
+static/protocol review is accepted for the exact candidate code. See [the review record](multi-host-review.md).
 
 ## Test commands (after the review gate is accepted)
 
