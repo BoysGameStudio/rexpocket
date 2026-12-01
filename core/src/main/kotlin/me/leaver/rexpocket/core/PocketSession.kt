@@ -105,6 +105,8 @@ class PocketSession(
     private val clientRef = AtomicReference<RexClient?>(null)
     private val sizeRef = AtomicReference(TermSize(80, 24, 8, 16))
     private var ownedBlock: String? = null
+    // A recorded claim is not necessarily acknowledged by Rex.
+    private var claimConfirmed = false
     /** The client this phone was when it took [ownedBlock]: each control connection is a new one. */
     @Volatile private var ownerClient: String? = null
     /** Session [ownedBlock] lives in; it can differ from the active one right after a switch. */
@@ -360,6 +362,22 @@ class PocketSession(
                 } catch (e: RexCallException) {
                     // bad_request can also mean the client is not attached. It is NOT confirmation.
                     if (e.code in setOf("not_found", "session_not_found")) return@withTimeoutOrNull true
+                    if (e.code == "bad_request") {
+                        // Only treat a bad_request as settled if the authoritative view no longer
+                        // contains that pane (a close event may not have arrived yet).
+                        try {
+                            val view = parseView(client.call("session.view",
+                                JSONObject().put("session_id", sid), timeoutMs = 500))
+                            if (view.sessionId == sid && view.allBlocks().none { it.id == block }) {
+                                return@withTimeoutOrNull true
+                            }
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (missing: RexCallException) {
+                            if (missing.code in setOf("not_found", "session_not_found")) return@withTimeoutOrNull true
+                        } catch (_: Exception) {
+                        }
+                    }
                 } catch (_: Exception) {
                 }
                 delay(100)
@@ -375,6 +393,7 @@ class PocketSession(
         ownedBlock = null
         ownedSession = null
         ownerClient = null
+        claimConfirmed = false
         lastResize = null
     }
 
@@ -386,6 +405,9 @@ class PocketSession(
             abandonedClient = current
             current
         }
+        // Publish the loss before waking an opener waiting for Live. Never issue a pane RPC
+        // using a connection that was just retired.
+        _state.update { if (it.phase == Phase.Live) it.copy(phase = Phase.Reconnecting, owning = false) else it }
         // An abort also handles a handshake still in progress.
         abandoned?.abort()
         retry.trySend(Unit)
@@ -561,9 +583,15 @@ class PocketSession(
                 view = null,
             )
         }
-        // Its blocks are gone with it; there is nothing left to disown.
-        ownedBlock = null
-        ownedSession = null
+        // Its blocks are gone with it; never clear a claim belonging to another session.
+        ownership.withLock {
+            if (ownedSession == sid) {
+                ownedBlock = null
+                ownedSession = null
+                ownerClient = null
+                claimConfirmed = false
+            }
+        }
         val next = _state.value.activeSessionId
         if (next != null) openSession(next)
     }
@@ -801,11 +829,10 @@ class PocketSession(
                     }
                 }
                 bootstrap()
-                if (!ready.isCompleted) ready.complete(Unit)
-                _state.update { it.copy(phase = Phase.Live, problem = null) }
-                // bootstrap is what attaches this connection to its session; only after it are pane
-                // calls taken. Panes that came back meanwhile start watching at once.
+                // The bootstrap has joined the preferred session before observers see Live.
                 attached.value = true
+                _state.update { it.copy(phase = Phase.Live, problem = null) }
+                if (!ready.isCompleted) ready.complete(Unit)
                 streams.forEach { it.retryNow() }
                 // Framing a long transcript includes JSON escaping and UTF-8 sizing.
                 launch(Dispatchers.Default) { inputLoop(client) }
@@ -919,9 +946,11 @@ class PocketSession(
                 val closed = payload.optNullableString("block_id") ?: event.optNullableString("block_id")
                 if (closed != null) {
                     ownership.withLock {
-                        if (ownedBlock == closed) {
+                        if (ownedBlock == closed && ownedSession == sid) {
                             ownedBlock = null
                             ownedSession = null
+                            ownerClient = null
+                            claimConfirmed = false
                         }
                     }
                     releasedBlocks -= closed
@@ -1081,17 +1110,21 @@ class PocketSession(
     fun watchPane(blockId: String): Flow<TerminalFeed> = flow {
         if (blockId.isBlank()) return@flow
         var backoff = MIN_BACKOFF_MS
+        var targetSession = _state.value.activeSessionId
         while (true) {
             // A data connection needs a ticket from the control connection: while that one is down,
             // asking for a pane only spins. This waits for it to come back.
             val live = _state.first { it.phase == Phase.Live }
             val sid = live.activeSessionId
+            if (targetSession != null && sid != targetSession) return@flow
             if (sid == null) {
                 // Nothing to watch until a session is open; the connection may still be coming up.
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(PANE_RETRY_MAX_MS)
                 continue
             }
+            targetSession = sid
+            if (live.view?.sessionId != sid || live.view.allBlocks().none { it.id == blockId }) return@flow
             try {
                 coroutineScope {
                     // The picture is what the person is waiting for, so its stream is asked for at
@@ -1150,7 +1183,8 @@ class PocketSession(
             val size = sizeRef.get()
             // A released pane is the desktop's, at the desktop's size. Sending ours would resize it
             // behind the user's back, which is the one thing release promises not to do.
-            if (blockId in releasedBlocks) {
+            if (blockId in releasedBlocks || !_state.value.owning ||
+                _state.value.activeSessionId != sid || _state.value.view?.focusedBlock()?.id != blockId) {
                 delay(RELEASE_WAIT_MS)
                 continue
             }
@@ -1207,26 +1241,9 @@ class PocketSession(
                 markReleased()
                 return@withLock
             }
-            if (ownedBlock == block && ownedSession == sid) {
+            if (ownedBlock == block && ownedSession == sid && claimConfirmed) {
                 markOwned()
                 return@withLock
-            }
-            // The pane left behind goes back to the desktop before the new one is taken.
-            val previous = ownedBlock
-            val previousSession = ownedSession
-            if (previous != null && previous != block) {
-                try {
-                    rpc(
-                        "session.disown_block",
-                        JSONObject().put("session_id", previousSession ?: sid).put("block_ids", JSONArray().put(previous)),
-                    )
-                } catch (e: RexCallException) {
-                    // A closed pane or destroyed session has nothing left to hand back; clear it and still take the new one.
-                    if (e.code != "bad_request" && e.code != "not_found" && e.code != "session_not_found") throw e
-                    trace("pane $previous: disown skipped (${e.code}: ${e.message})")
-                }
-                ownedBlock = null
-                ownedSession = null
             }
             takePaneLocked(sid, block)
         }
@@ -1244,11 +1261,18 @@ class PocketSession(
             return
         }
         val client = clientRef.get() ?: throw NotReadyException("Not connected yet")
+        if (ownedBlock != null && (ownedBlock != block || ownedSession != sid)) {
+            releaseTrackedClaim(client)
+        }
+        if (synchronized(resumeLock) { abandonedClient === client } || state.value.phase != Phase.Live) {
+            throw NotReadyException("Retired control connection")
+        }
         // Record the claim before dispatch. A timeout or cancellation cannot prove that Rex did
         // not process own_block; retirement must still attempt to disown this exact pane.
         ownedBlock = block
         ownedSession = sid
         ownerClient = client.welcome?.clientId
+        claimConfirmed = false
         client.call(
             "session.own_block",
             JSONObject()
@@ -1261,6 +1285,7 @@ class PocketSession(
             markReleased()
             return
         }
+        claimConfirmed = true
         lastResize = null
         markOwned()
     }
@@ -1271,20 +1296,18 @@ class PocketSession(
      * release outlives this screen; it belongs to the pane until Take over.
      */
     suspend fun releasePane() {
-        val sid = ownedSession ?: requireSession()
-        val block = ownedBlock ?: requireBlock().second
+        val (sid, block) = requireBlock()
         trace("pane $block: release asked")
         // Marked before the lock, so an own_block already in flight sees it and gives the pane back.
         releasedBlocks.add(block)
         markReleased()
         ownership.withLock {
-            rpc(
-                "session.disown_block",
-                JSONObject().put("session_id", sid).put("block_ids", JSONArray().put(block)),
-            )
-            if (ownedBlock == block) {
-                ownedBlock = null
-                ownedSession = null
+            if (ownedBlock == block && ownedSession == sid) {
+                releaseTrackedClaim(clientRef.get())
+            } else {
+                // No tracked claim on this pane; explicitly leaving its line is still safe.
+                rpc("session.disown_block", JSONObject().put("session_id", sid)
+                    .put("block_ids", JSONArray().put(block)))
             }
             lastResize = null
             markReleased()
@@ -1363,6 +1386,8 @@ class PocketSession(
             if (ownedBlock == blockId) {
                 ownedBlock = null
                 ownedSession = null
+                ownerClient = null
+                claimConfirmed = false
             }
             lastResize = null
             markReleased()

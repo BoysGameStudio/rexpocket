@@ -119,6 +119,7 @@ class RexClient(
     }
 
     private suspend fun awaitReply(id: String, method: String, msg: JSONObject, timeoutMs: Long): JSONObject {
+        if (closed.get()) throw ConnectionDroppedException("Connection closed", null)
         val ws = socket ?: throw IllegalStateException("Not connected to Rex")
         // Rex closes a connection whose first message is not the hello, so nothing else goes out
         // before its welcome. A connection that never opens fails this call the way it failed.
@@ -128,7 +129,7 @@ class RexClient(
         }
         val waiter = CompletableDeferred<JSONObject>()
         pending[id] = waiter
-        if (!ws.send(msg.toString())) {
+        if (closed.get() || !ws.send(msg.toString())) {
             pending.remove(id)
             // A connection that went away under a call is a drop, which the app says in its own
             // words; a socket that never opened is the failure that kept it from opening.

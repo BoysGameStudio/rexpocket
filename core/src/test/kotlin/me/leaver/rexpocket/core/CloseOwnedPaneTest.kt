@@ -95,6 +95,34 @@ class CloseOwnedPaneTest {
     }
 
     @Test
+    fun unconfirmedDisownDoesNotResumeTheOldControlClient() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, transientDisownErrors = Int.MAX_VALUE).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.state.first { it.phase == Phase.Live } }
+                val watch = scope.launch { session.watchPane("block:1").collect { } }
+                withTimeout(5_000) {
+                    while (rex.ownerOf("block:1") != "client:test" || !session.state.value.owning) delay(20)
+                }
+                watch.cancel()
+                watch.join()
+                session.deactivateTerminal()
+                withTimeout(8_000) {
+                    while (rex.helloTokens.size < 2 || session.state.value.phase != Phase.Live) delay(20)
+                }
+                assertEquals(listOf("", ""), rex.helloTokens.take(2))
+                assertFalse(session.state.value.owning)
+                assertEquals(1, rex.ownCalls.count { it == "block:1" })
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun readsDirectoriesForUnopenedTabsEvenWhenTheShellReportsNoPwd() = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = false,
@@ -444,6 +472,7 @@ private class FakeRexForClose(
     private val dataSockets = CopyOnWriteArrayList<WebSocket>()
     private val controlSockets = CopyOnWriteArrayList<WebSocket>()
     val controlConnectionCount = AtomicInteger()
+    val helloTokens = CopyOnWriteArrayList<String>()
     private val heldProcessReply = CompletableDeferred<() -> Unit>()
     private val remainingTransientDisowns = AtomicInteger(transientDisownErrors)
     val disownCalls = CopyOnWriteArrayList<String>()
@@ -501,15 +530,17 @@ private class FakeRexForClose(
         override fun onMessage(webSocket: WebSocket, text: String) {
             val message = JSONObject(text)
             when (message.optString("type")) {
-                "hello" -> webSocket.send(
-                    JSONObject()
-                        .put("type", "welcome")
-                        .put("api_revision", 11)
-                        .put("limits", JSONObject().put("max_message_bytes", 1_048_576))
-                        .put("client", JSONObject().put("id", "client:test"))
-                        .put("reconnect_token", "tok:test")
-                        .toString(),
-                )
+                "hello" -> {
+                    helloTokens += message.optString("reconnect_token", "")
+                    webSocket.send(
+                        JSONObject()
+                            .put("type", "welcome")
+                            .put("api_revision", 11)
+                            .put("limits", JSONObject().put("max_message_bytes", 1_048_576))
+                            .put("client", JSONObject().put("id", "client:test").put("reconnect_token", "tok:test"))
+                            .toString(),
+                    )
+                }
                 "request" -> handleRequest(webSocket, message)
             }
         }
