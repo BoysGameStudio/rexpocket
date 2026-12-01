@@ -18,7 +18,7 @@ import org.junit.Test
 
 class TerminalCoordinatorTest {
     @Test
-    fun retirementDoesNotDependOnTheUiCollectorBeingDisposed() = runBlocking {
+    fun retirementDoesNotDependOnTheUiCollectorBeingDisposed(): Unit = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         try {
             val coordinator = TerminalCoordinator(scope)
@@ -44,7 +44,7 @@ class TerminalCoordinatorTest {
     }
 
     @Test
-    fun rapidReplacementCannotSkipAnEarlierNonCancellableRelease() = runBlocking {
+    fun rapidReplacementCannotSkipAnEarlierNonCancellableRelease(): Unit = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         val allowRelease = CompletableDeferred<Unit>()
         try {
@@ -80,7 +80,7 @@ class TerminalCoordinatorTest {
     }
 
     @Test
-    fun aLateCollectorCannotForgetItsReplacement() = runBlocking {
+    fun aLateCollectorCannotForgetItsReplacement(): Unit = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         try {
             val coordinator = TerminalCoordinator(scope)
@@ -99,7 +99,7 @@ class TerminalCoordinatorTest {
     }
 
     @Test
-    fun collectorDisposalWaitsForActionsBeforeReleasingClaims() = runBlocking {
+    fun collectorDisposalWaitsForActionsBeforeReleasingClaims(): Unit = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         val allowAction = CompletableDeferred<Unit>()
         try {
@@ -138,7 +138,7 @@ class TerminalCoordinatorTest {
     }
 
     @Test
-    fun retirementCancelsAnOpeningAndAnActionBeforeRelease() = runBlocking {
+    fun retirementCancelsAnOpeningAndAnActionBeforeRelease(): Unit = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         try {
             val coordinator = TerminalCoordinator(scope)

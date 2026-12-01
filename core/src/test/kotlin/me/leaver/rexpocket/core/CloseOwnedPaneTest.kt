@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class CloseOwnedPaneTest {
     @Test
-    fun twoHostsKeepTheirControlConnectionsWhenSwitchingTerminal() = runBlocking {
+    fun twoHostsKeepTheirControlConnectionsWhenSwitchingTerminal(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, transientDisownErrors = 1).use { first ->
             FakeRexForClose(sendBlockClosedEvent = true, reportedDirectories = mapOf("block:1" to "/tmp/second")).use { second ->
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -97,7 +97,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun bootstrapIgnoresOldEventsButAppliesNewerEventsBeforeReply() = runBlocking {
+    fun bootstrapIgnoresOldEventsButAppliesNewerEventsBeforeReply(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, sequencedBootstrapEvents = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -117,7 +117,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun desktopTakeoverRemovesPhoneClaimBeforeTerminalRetires() = runBlocking {
+    fun desktopTakeoverRemovesPhoneClaimBeforeTerminalRetires(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -147,7 +147,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun scriptedKeyRetirementReleasesClaimsInOtherSessionsWithoutClosingControl() = runBlocking {
+    fun scriptedKeyRetirementReleasesClaimsInOtherSessionsWithoutClosingControl(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, scriptClaimsSession = "session:2",
             initialSessions = linkedMapOf("session:1" to listOf("block:1"),
                 "session:2" to listOf("block:2"))).use { rex ->
@@ -179,7 +179,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun legacyServerWithoutDetachFallsBackToFreshControlClient() = runBlocking {
+    fun legacyServerWithoutDetachFallsBackToFreshControlClient(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, scriptClaimsSession = "session:2",
             detachUnsupported = true, initialSessions = linkedMapOf("session:1" to listOf("block:1"),
                 "session:2" to listOf("block:2"))).use { rex ->
@@ -203,7 +203,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun removedAgentRecordDoesNotResurrectFromPendingStatusRead() = runBlocking {
+    fun removedAgentRecordDoesNotResurrectFromPendingStatusRead(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true,
             initialSessions = mapOf("session:1" to listOf("block:1")),
             statusRecordsBeforeReply = JSONArray()
@@ -231,7 +231,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun statusDeltaDuringReadPreservesOtherAgentRecords() = runBlocking {
+    fun statusDeltaDuringReadPreservesOtherAgentRecords(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true,
             initialSessions = mapOf("session:1" to listOf("block:1")),
             statusRecordsBeforeReply = JSONArray()
@@ -261,7 +261,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun failedBootstrapNeverResumesPartiallyInitializedClient() = runBlocking {
+    fun failedBootstrapNeverResumesPartiallyInitializedClient(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, failFirstBootstrap = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -278,7 +278,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun attachUsesItsSnapshotWatermarkAndRefreshesNewerLayoutEvents() = runBlocking {
+    fun attachUsesItsSnapshotWatermarkAndRefreshesNewerLayoutEvents(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, sequencedAttachEvents = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -301,7 +301,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun destroyDuringInitialViewReadDoesNotResurrectUnopenedSession() = runBlocking {
+    fun destroyDuringInitialViewReadDoesNotResurrectUnopenedSession(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, holdViewForSession = "session:2",
             initialSessions = linkedMapOf("session:1" to listOf("block:1"),
                 "session:2" to listOf("block:2"))).use { rex ->
@@ -330,7 +330,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun retiringLayoutReleasesImplicitClaimsWithoutDisconnectingControl() = runBlocking {
+    fun retiringLayoutReleasesImplicitClaimsWithoutDisconnectingControl(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -352,7 +352,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun cancelledLayoutMutationNeverResumesAnUncertainClient() = runBlocking {
+    fun cancelledLayoutMutationNeverResumesAnUncertainClient(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, holdLayoutReply = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -377,7 +377,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun retiringTerminalRejectsQueuedInputWithoutClosingHealthyControl() = runBlocking {
+    fun retiringTerminalRejectsQueuedInputWithoutClosingHealthyControl(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, holdFirstWrite = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -409,7 +409,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun unconfirmedDisownDoesNotResumeTheOldControlClient() = runBlocking {
+    fun unconfirmedDisownDoesNotResumeTheOldControlClient(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, transientDisownErrors = Int.MAX_VALUE).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -437,7 +437,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun readsDirectoriesForUnopenedTabsEvenWhenTheShellReportsNoPwd() = runBlocking {
+    fun readsDirectoriesForUnopenedTabsEvenWhenTheShellReportsNoPwd(): Unit = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = false,
             initialSessions = linkedMapOf(
@@ -474,7 +474,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun processEventWithoutCwdDoesNotDiscardTheInitialDirectory() = runBlocking {
+    fun processEventWithoutCwdDoesNotDiscardTheInitialDirectory(): Unit = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = false,
             initialSessions = mapOf("session:1" to listOf("block:1")),
@@ -501,7 +501,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun closingOwnedPaneWithBlockClosedEventTakesNextPaneWithoutStaleDisown() = runBlocking {
+    fun closingOwnedPaneWithBlockClosedEventTakesNextPaneWithoutStaleDisown(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -550,7 +550,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun closingOwnedPaneWithoutBlockClosedEventStillTakesNextPane() = runBlocking {
+    fun closingOwnedPaneWithoutBlockClosedEventStillTakesNextPane(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = false).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -592,7 +592,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun transientDisownFailureRetriesDisownBeforeTakingNextPane() = runBlocking {
+    fun transientDisownFailureRetriesDisownBeforeTakingNextPane(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, transientDisownErrors = 1).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -633,7 +633,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun watchingABlankBlockIdEndsImmediatelyWithoutCallingRex() = runBlocking {
+    fun watchingABlankBlockIdEndsImmediatelyWithoutCallingRex(): Unit = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val session = PocketSession(rex.endpoint)
@@ -655,7 +655,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun closingLastPaneDestroysTheSession() = runBlocking {
+    fun closingLastPaneDestroysTheSession(): Unit = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = true,
             initialSessions = mapOf("session:1" to listOf("block:1")),
@@ -685,7 +685,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun closingLastTabDestroysTheSession() = runBlocking {
+    fun closingLastTabDestroysTheSession(): Unit = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = true,
             initialSessions = mapOf("session:1" to listOf("block:1", "block:2")),
@@ -713,7 +713,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun closingUnknownBlockDoesNotDestroySession() = runBlocking {
+    fun closingUnknownBlockDoesNotDestroySession(): Unit = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = true,
             initialSessions = mapOf("session:1" to listOf("block:1")),
@@ -735,7 +735,7 @@ class CloseOwnedPaneTest {
     }
 
     @Test
-    fun closingLastPaneInMultiSessionSwitchesToNextSessionQuietly() = runBlocking {
+    fun closingLastPaneInMultiSessionSwitchesToNextSessionQuietly(): Unit = runBlocking {
         FakeRexForClose(
             sendBlockClosedEvent = true,
             initialSessions = linkedMapOf(

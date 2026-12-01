@@ -21,7 +21,7 @@ class HostConnectionManagerTest {
     private fun host(id: String) = SavedHost(id, id, "127.0.0.1", 7297, true)
 
     @Test
-    fun replacementCannotPublishOldStateAndDoesNotAffectAnotherHost() = runBlocking {
+    fun replacementCannotPublishOldStateAndDoesNotAffectAnotherHost(): Unit = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         try {
             val manager = HostConnectionManager(scope, scope)
@@ -45,7 +45,7 @@ class HostConnectionManagerTest {
     }
 
     @Test
-    fun deletionAndReadditionWaitForTheOldConnection() = runBlocking {
+    fun deletionAndReadditionWaitForTheOldConnection(): Unit = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         try {
             val manager = HostConnectionManager(scope, scope)

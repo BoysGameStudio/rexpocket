@@ -47,6 +47,10 @@ jobs:
 
       - name: Test protocol and connection lifecycle
         run: ./gradlew --no-daemon --console=plain :core:test
+
+      - name: Verify the multi-host core tests were executed
+        run: python3 tools/check-multi-host-test-reports.py core
+
       - name: Fetch and verify the pinned Ghostty source dependencies
         run: |
           python3 - <<'PY'
@@ -95,6 +99,9 @@ jobs:
       - name: Test and assemble the isolated Android preview
         run: ./gradlew --no-daemon --console=plain --max-workers=2 -PmultiHostPreview=true :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 
+      - name: Verify the multi-host Android unit tests were executed
+        run: python3 tools/check-multi-host-test-reports.py app
+
       - name: Verify the preview cannot replace the official app
         run: |
           apk=app/build/outputs/apk/debug/app-debug.apk
@@ -110,6 +117,10 @@ jobs:
           path: RexPocket-MultiHost-Preview.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Print detailed JUnit failures
+        if: failure()
+        run: python3 tools/check-multi-host-test-reports.py failures
 
       - name: Upload test reports
         if: always()
