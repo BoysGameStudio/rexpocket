@@ -130,6 +130,9 @@ class PocketSession(
     // Layout creation and user key bindings may create claims other than the explicit pane.
     // Guard this set with ownership; it belongs to the current control connection.
     private val possibleImplicitClaims = mutableSetOf<String>()
+    // client.key can execute configured Lua, which is not limited to the key's session.
+    // This flag is protected by ownership and remains set until the client is swept or abandoned.
+    private var possibleScriptClaims = false
 
     // Serialize structural snapshots and event application on this host only. Other hosts have
     // independent locks. A delayed attach/view cannot resurrect a session removed by an event.
@@ -382,7 +385,21 @@ class PocketSession(
     }
 
     /** Caller holds ownership. Release explicit and potentially implicit claims, not other clients' claims. */
-    private suspend fun releaseAllClaims(client: RexClient?) {
+    private suspend fun releaseAllClaims(client: RexClient?, keepSession: String? = state.value.activeSessionId) {
+        if (possibleScriptClaims) {
+            // A Lua key binding can have attached or claimed a different session, including
+            // one not yet published by the event collector. Enumerate the SERVER's sessions,
+            // not the cached view. Detaching is a no-op for sessions we never joined.
+            val confirmed = client != null && sweepScriptClaims(client, keepSession)
+            if (!confirmed) {
+                abandonControl(client)
+                trace("retired scripted client: cross-session release unconfirmed; discarded resume token")
+            }
+            possibleScriptClaims = false
+            possibleImplicitClaims.clear()
+            clearTrackedClaim()
+            return
+        }
         releaseTrackedClaim(client)
         val sessions = possibleImplicitClaims.toList()
         for (sid in sessions) {
@@ -410,6 +427,53 @@ class PocketSession(
             }
         }
         possibleImplicitClaims.clear()
+    }
+
+    /**
+     * Caller holds ownership, after input/actions are fenced and outstanding calls have settled.
+     * Preserve attach_all monitoring and (if it still exists) the selected attachment.
+     * The total budget is bounded even for a slow server or a very large session list.
+     * A server without detach support, or a malformed/failed response, forces a fresh client.
+     */
+    private suspend fun sweepScriptClaims(client: RexClient, keepSession: String?): Boolean =
+        withTimeoutOrNull(5_000) {
+            try {
+                val response = client.call("session.list", timeoutMs = 1_500)
+                val sessions = response.getJSONArray("sessions")
+                if (sessions.length() > 128) return@withTimeoutOrNull false
+                val ids = (0 until sessions.length()).map {
+                    sessions.getJSONObject(it).getString("session_id").also { id ->
+                        require(id.isNotBlank()) { "Empty session ID in release sweep" }
+                    }
+                }.distinct()
+                // Drop all other individual attachments, without stopping global subscription.
+                for (sid in ids) {
+                    if (sid == keepSession) continue
+                    client.call("session.detach", JSONObject().put("session_id", sid), timeoutMs = 1_200)
+                }
+                if (keepSession != null && keepSession in ids) {
+                    try {
+                        client.call("session.disown_block", JSONObject().put("session_id", keepSession),
+                            timeoutMs = 1_200)
+                    } catch (e: RexCallException) {
+                        if (e.code != "session_not_found") throw e
+                    }
+                }
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                trace("script release sweep failed: ${e.message}")
+                false
+            }
+        } == true
+
+    private fun clearTrackedClaim() {
+        ownedBlock = null
+        ownedSession = null
+        ownerClient = null
+        claimConfirmed = false
+        lastResize = null
     }
 
     /** Called under ownership. A successful disown is preferable to any control reconnect. */
@@ -460,11 +524,7 @@ class PocketSession(
             abandonControl(client)
             trace("retired pane $block: disown unconfirmed; discarded resume token")
         }
-        ownedBlock = null
-        ownedSession = null
-        ownerClient = null
-        claimConfirmed = false
-        lastResize = null
+        clearTrackedClaim()
     }
 
     private fun abandonControl(expected: RexClient?) {
@@ -858,11 +918,11 @@ class PocketSession(
                         val text = if (batch.size == 1) first.data() else batch.joinToString("") { it.data() }
                         client.writeTerminal(first.payload, text, ::current)
                     } else if (first.method == "client.key") {
-                        // Rex key bindings can run arbitrary layout actions. Track that session
-                        // even when the resulting new block never reaches our view.
+                        // Configured Lua may mutate attachments/claims in ANY session; the
+                        // reply's handled flag is not proof that no such mutation happened.
                         ownership.withLock {
                             if (!current()) throw NotReadyException("Terminal input was cancelled by navigation")
-                            possibleImplicitClaims += first.target().first
+                            possibleScriptClaims = true
                             mutationCall(client, first.method, first.payload)
                         }
                     } else {
@@ -980,7 +1040,7 @@ class PocketSession(
             _state.update { if (it.phase == Phase.Live) it.copy(phase = Phase.Reconnecting, owning = false) else it }
             withContext(NonCancellable) {
                 try {
-                    ownership.withLock { releaseAllClaims(client) }
+                    ownership.withLock { releaseAllClaims(client, keepSession = null) }
                 } catch (_: Exception) {
                     abandonControl(client)
                 }
@@ -1127,6 +1187,12 @@ class PocketSession(
                 "program_status_changed" -> {
                     statusRecords[block] = applyStatusEvent(statusRecords[block].orEmpty(), body)
                     reported?.programRecordIds?.add(body.optNullableString("id") ?: "")
+                }
+                "program_status_removed" -> {
+                    val ids = body.optJSONArray("ids") ?: return
+                    val removed = (0 until ids.length()).mapNotNull { ids.optString(it).takeIf(String::isNotBlank) }
+                    statusRecords[block] = statusRecords[block].orEmpty() - removed.toSet()
+                    reported?.programRecordIds?.addAll(removed)
                 }
                 "pwd_changed" -> {
                     val pwd = reportedPwd(body)
@@ -1477,7 +1543,7 @@ class PocketSession(
         }
         val client = clientRef.get() ?: throw NotReadyException("Not connected yet")
         if (ownedBlock != block || ownedSession != sid) {
-            releaseAllClaims(client)
+            releaseAllClaims(client, keepSession = sid)
         }
         if (synchronized(resumeLock) { abandonedClient === client } || state.value.phase != Phase.Live) {
             throw NotReadyException("Retired control connection")
@@ -1517,7 +1583,9 @@ class PocketSession(
         releasedBlocks.add(block)
         markReleased()
         ownership.withLock {
-            if (ownedBlock == block && ownedSession == sid) {
+            if (possibleScriptClaims || possibleImplicitClaims.isNotEmpty()) {
+                releaseAllClaims(clientRef.get(), keepSession = sid)
+            } else if (ownedBlock == block && ownedSession == sid) {
                 releaseTrackedClaim(clientRef.get())
             } else {
                 // No tracked claim on this pane; explicitly leaving its line is still safe.

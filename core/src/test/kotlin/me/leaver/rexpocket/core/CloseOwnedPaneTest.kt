@@ -117,6 +117,87 @@ class CloseOwnedPaneTest {
     }
 
     @Test
+    fun scriptedKeyRetirementReleasesClaimsInOtherSessionsWithoutClosingControl() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, scriptClaimsSession = "session:2",
+            initialSessions = linkedMapOf("session:1" to listOf("block:1"),
+                "session:2" to listOf("block:2"))).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                session.sendKey("enter")
+                assertEquals("client:test", rex.ownerOf("block:2"))
+                session.deactivateTerminal()
+                assertNull(rex.ownerOf("block:2"))
+                assertTrue("session:2" in rex.detachedSessions)
+                assertFalse("session:1" in rex.detachedSessions)
+                assertEquals(Phase.Live, session.state.value.phase)
+                assertEquals(1, rex.controlConnectionCount.get())
+                rex.reportProgramStatus("session:2", "block:2", "blocked")
+                withTimeout(5_000) {
+                    session.state.first { it.blockStatus["block:2"]?.state == "blocked" }
+                }
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun legacyServerWithoutDetachFallsBackToFreshControlClient() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true, scriptClaimsSession = "session:2",
+            detachUnsupported = true, initialSessions = linkedMapOf("session:1" to listOf("block:1"),
+                "session:2" to listOf("block:2"))).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                session.sendKey("enter")
+                session.deactivateTerminal()
+                withTimeout(8_000) {
+                    while (rex.helloTokens.size < 2 || session.state.value.phase != Phase.Live) delay(20)
+                }
+                assertEquals(listOf("", ""), rex.helloTokens.take(2))
+                assertFalse(session.state.value.owning)
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun removedAgentRecordDoesNotResurrectFromPendingStatusRead() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true,
+            initialSessions = mapOf("session:1" to listOf("block:1")),
+            statusRecordsBeforeReply = JSONArray()
+                .put(JSONObject().put("id", "agent").put("state", "blocked"))
+                .put(JSONObject().put("id", "other-agent").put("state", "working"))).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                val reply = withTimeout(5_000) { rex.heldStatusReply.await() }
+                rex.reportProgramStatus("session:1", "block:1", "blocked")
+                withTimeout(5_000) { session.state.first { it.blockStatus["block:1"]?.state == "blocked" } }
+                rex.removeProgramStatuses("session:1", "block:1", listOf("agent"))
+                withTimeout(5_000) { session.state.first { it.blockStatus["block:1"] == null } }
+                reply()
+                val state = withTimeout(5_000) { session.state.first { "block:1" in it.statusKnown } }
+                assertEquals("other-agent", state.blockStatus["block:1"]?.id)
+                assertEquals("working", state.blockStatus["block:1"]?.state)
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun statusDeltaDuringReadPreservesOtherAgentRecords() = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true,
             initialSessions = mapOf("session:1" to listOf("block:1")),
@@ -668,6 +749,8 @@ private class FakeRexForClose(
     private val holdLayoutReply: Boolean = false,
     private val failFirstBootstrap: Boolean = false,
     private val statusRecordsBeforeReply: JSONArray? = null,
+    private val scriptClaimsSession: String? = null,
+    private val detachUnsupported: Boolean = false,
 ) : AutoCloseable {
     private val server = MockWebServer()
     private val sessionOrder = CopyOnWriteArrayList(initialSessions.keys)
@@ -696,6 +779,7 @@ private class FakeRexForClose(
     val heldStatusReply = CompletableDeferred<() -> Unit>()
     val layoutArrived = CompletableDeferred<Unit>()
     val wholeSessionDisowns = CopyOnWriteArrayList<String>()
+    val detachedSessions = CopyOnWriteArrayList<String>()
 
     private val ticket = ByteArray(16) { (it + 1).toByte() }
     private val ticketText = Base64.getUrlEncoder().withoutPadding().encodeToString(ticket)
@@ -721,6 +805,12 @@ private class FakeRexForClose(
         val event = JSONObject().put("block_id", block).put("name", "program_status_changed")
             .put("payload", JSONObject().put("id", "agent").put("record",
                 JSONObject().put("state", state).put("app", "codex")))
+        controlSockets.forEach { it.send(sessionEvent(sid, "block_event", event)) }
+    }
+
+    fun removeProgramStatuses(sid: String, block: String, ids: List<String>) {
+        val event = JSONObject().put("block_id", block).put("name", "program_status_removed")
+            .put("payload", JSONObject().put("ids", JSONArray(ids)))
         controlSockets.forEach { it.send(sessionEvent(sid, "block_event", event)) }
     }
 
@@ -780,6 +870,23 @@ private class FakeRexForClose(
                 writeCalls += payload.optJSONObject("args")?.optString("data").orEmpty()
                 val answer: () -> Unit = { webSocket.send(response(id, JSONObject())); Unit }
                 if (holdFirstWrite && writeCalls.size == 1) heldWriteReply.complete(answer) else answer()
+            }
+            "client.key" -> {
+                scriptClaimsSession?.let { sid ->
+                    liveBlocks[sid].orEmpty().forEach { owners[it] = "client:test" }
+                }
+                // A Lua script may mutate state and still allow the key to pass through.
+                webSocket.send(response(id, JSONObject().put("handled", false)))
+            }
+            "session.detach" -> {
+                val sid = payload.getString("session_id")
+                if (detachUnsupported) {
+                    webSocket.send(error(id, "method_not_found", 404, "detach unavailable"))
+                } else {
+                    detachedSessions += sid
+                    liveBlocks[sid].orEmpty().forEach { owners.remove(it, "client:test") }
+                    webSocket.send(response(id, JSONObject()))
+                }
             }
             "session.bootstrap" -> {
                 if (bootstrapCalls.incrementAndGet() == 1 && failFirstBootstrap) {
