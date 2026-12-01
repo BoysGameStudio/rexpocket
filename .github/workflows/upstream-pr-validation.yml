@@ -1,0 +1,217 @@
+name: Clean upstream PR validation
+
+on:
+  push:
+    branches: [ci/upstream-pr-validation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-pr-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.kind }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: ime-only
+            sha: 1da02c466d5a4a393175088aa574fad37f4fdcbc
+          - kind: multi-host-with-ime
+            sha: a550e6214fc47f1ff54cff99da0484ae1e3412e0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GHOSTTY_ZIG_KEEP_PROXY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: '13114758' # Android command-line tools 19.0
+          log-accepted-android-sdk-licenses: false
+          packages: 'platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.2.13676358'
+
+      - name: Select the pinned Android NDK
+        run: |
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          test -x "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+
+      - name: Verify immutable checkout and install report checker
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test ! -e .github/workflows/multi-host-preview.yml
+          cat > "$RUNNER_TEMP/check-reports.py" <<'PY'
+          #!/usr/bin/env python3
+          """Fail CI if the multi-host regression classes did not actually execute."""
+          import sys
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          
+          REPORTS = {
+              "core": (Path("core/build/test-results/test"), {
+                  "me.leaver.rexpocket.core.CloseOwnedPaneTest": 24,
+                  "me.leaver.rexpocket.core.AttentionLedgerTest": 8,
+              }),
+              "ime": (Path("app/build/test-results/testDebugUnitTest"), {
+                  "me.leaver.rexpocket.ui.TerminalInputLineTest": 5,
+              }),
+              "app": (Path("app/build/test-results/testDebugUnitTest"), {
+                  "me.leaver.rexpocket.ActivityOwnerGateTest": 2,
+                  "me.leaver.rexpocket.ui.HostConnectionManagerTest": 2,
+                  "me.leaver.rexpocket.ui.TerminalCoordinatorTest": 5,
+                  "me.leaver.rexpocket.ui.HomeKeysTest": 4,
+              }),
+          }
+          
+          
+          def verify(kind):
+              directory, expected = REPORTS[kind]
+              problems = []
+              for class_name, minimum in expected.items():
+                  report = directory / f"TEST-{class_name}.xml"
+                  if not report.is_file():
+                      problems.append(f"{class_name}: missing report")
+                      continue
+                  suite = ET.parse(report).getroot()
+                  cases = suite.findall("testcase")
+                  passed = sum(
+                      case.get("name") != "initializationError"
+                      and all(case.find(tag) is None for tag in ("failure", "error", "skipped"))
+                      for case in cases
+                  )
+                  print(f"{class_name}: {passed}/{len(cases)} passing; expected at least {minimum}")
+                  if len(cases) < minimum or passed != len(cases):
+                      problems.append(f"{class_name}: regression class did not fully pass")
+              if problems:
+                  sys.exit("\n".join(problems))
+          
+          
+          def print_failures():
+              for directory, _ in REPORTS.values():
+                  for report in sorted(directory.glob("TEST-*.xml")):
+                      for case in ET.parse(report).getroot().findall("testcase"):
+                          for tag in ("failure", "error"):
+                              failure = case.find(tag)
+                              if failure is not None:
+                                  print(f"{case.get('classname')}.{case.get('name')}: {failure.get('message')}")
+                                  if failure.text:
+                                      print(failure.text)
+          
+          
+          if __name__ == "__main__":
+              if len(sys.argv) != 2 or sys.argv[1] not in (*REPORTS, "failures"):
+                  sys.exit("Usage: check-multi-host-test-reports.py core|app|failures")
+              if sys.argv[1] == "failures":
+                  print_failures()
+              else:
+                  verify(sys.argv[1])
+          PY
+
+      - name: Test protocol and connection lifecycle
+        run: ./gradlew --no-daemon --console=plain :core:test
+
+      - name: Verify the multi-host core tests were executed
+        if: matrix.kind == 'multi-host-with-ime'
+        run: python3 "$RUNNER_TEMP/check-reports.py" core
+
+      - name: Fetch and verify the pinned Ghostty source dependencies
+        run: |
+          python3 - <<'PY'
+          import importlib.util, json, os, pathlib, subprocess, tarfile, tempfile
+          spec = importlib.util.spec_from_file_location('ghostty_build', 'tools/build-ghostty.py')
+          builder = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(builder)
+          manifest = json.loads((builder.NATIVE / 'source.json').read_text())
+          cache = builder.BUILD / 'cache'
+          cache.mkdir(parents=True, exist_ok=True)
+          zig_info = manifest['zig']['x86_64-linux']
+          zig_archive = cache / pathlib.Path(zig_info['tarball']).name
+          source_archive = cache / f"ghostty-{manifest['revision']}.tar.gz"
+          builder.download(zig_info['tarball'], zig_info['shasum'], zig_archive)
+          builder.download(manifest['source_url'], manifest['source_sha256'], source_archive)
+          zig_root = cache / zig_archive.name.removesuffix('.tar.xz')
+          source_root = cache / f"ghostty-{manifest['revision']}"
+          builder.extract(zig_archive, zig_root)
+          builder.extract(source_archive, source_root)
+          env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(builder.BUILD / 'zig-cache'))
+          dependencies = json.loads((source_root / 'deps/libghostty-vt-third-party.json').read_text())
+          for dependency in dependencies['third_party']:
+              if dependency['kind'] != 'zig-package':
+                  continue
+              with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as temporary:
+                  temporary = pathlib.Path(temporary)
+                  archive = temporary / 'package.tar.gz'
+                  subprocess.run(['curl', '-fsSL', '--retry', '3', '--connect-timeout', '20',
+                      '--max-time', '300', dependency['url'], '-o', str(archive)], check=True)
+                  unpacked = temporary / 'unpacked'
+                  unpacked.mkdir()
+                  with tarfile.open(archive) as tar:
+                      tar.extractall(unpacked, filter='data')
+                  roots = list(unpacked.iterdir())
+                  if len(roots) != 1 or not roots[0].is_dir():
+                      raise RuntimeError('Unexpected dependency archive layout')
+                  # Fetch the package directory: Zig 0.17's no-save archive fetch
+                  # otherwise recompresses an extra top-level directory into its cache.
+                  result = subprocess.run([str(zig_root / 'zig'), 'fetch', str(roots[0])],
+                      cwd=source_root, env=env, check=True, text=True, capture_output=True)
+                  if result.stdout.strip() != dependency['hash']:
+                      raise RuntimeError(f"Dependency hash mismatch: {dependency['name']}")
+                  print(f"Verified {dependency['name']}: {dependency['hash']}")
+          PY
+
+      - name: Test and lint the upstream Android source
+        run: ./gradlew --no-daemon --console=plain --max-workers=2 :app:testDebugUnitTest :app:lintDebug
+
+      - name: Verify the Unicode IME regression class was executed
+        run: python3 "$RUNNER_TEMP/check-reports.py" ime
+
+      - name: Verify the multi-host Android unit tests were executed
+        if: matrix.kind == 'multi-host-with-ime'
+        run: python3 "$RUNNER_TEMP/check-reports.py" app
+
+      - name: Assemble upstream debug APK after regression tests pass
+        run: ./gradlew --no-daemon --console=plain --max-workers=2 :app:assembleDebug
+
+      - name: Verify normal upstream APK metadata (do not distribute APK)
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/36.1.0/aapt2" dump badging "$apk" > "$RUNNER_TEMP/upstream-apk-metadata.txt"
+          grep -F "package: name='me.leaver.rexpocket' versionCode='38'" "$RUNNER_TEMP/upstream-apk-metadata.txt"
+          "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify --print-certs "$apk"
+
+      - name: Print detailed JUnit failures
+        if: failure()
+        run: python3 "$RUNNER_TEMP/check-reports.py" failures
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-pr-test-reports-${{ matrix.kind }}
+          path: |
+            core/build/test-results/test/
+            app/build/test-results/testDebugUnitTest/
+            app/build/reports/lint-results-debug.*
+            ${{ runner.temp }}/upstream-apk-metadata.txt
+          if-no-files-found: ignore
+          retention-days: 14
