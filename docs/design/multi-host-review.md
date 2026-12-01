@@ -74,3 +74,15 @@ References:
 ## Acceptance policy
 
 Only promote the exact reviewed code or a documentation-only descendant to the CI-enabled feature branch. A subsequent code change invalidates the source review of the changed paths. Compile/test/lint/package results and real-device acceptance remain independent gates. Do not submit an upstream PR or publish a release until verification is complete.
+
+## CI failure follow-up (2026-12-01)
+
+Run [46664004657](https://github.com/BoysGameStudio/rexpocket/actions/runs/46664004657) failed at :core:test on the first CI candidate. The actual JUnit XML report states:
+
+> Method scriptedKeyRetirementReleasesClaimsInOtherSessionsWithoutClosingControl() should be void
+
+The entire CloseOwnedPaneTest class failed initialization; its 24 regression methods did not execute. The earlier source review failed to catch Kotlin's inferred return type from the final StateFlow.first() expression. This supersedes any claim that those tests had been validated.
+
+The fix in 27ae5305e765f72daecd7da0065f6413f5e41429 explicitly specifies Unit for all 31 coroutine tests in CloseOwnedPaneTest, TerminalCoordinatorTest and HostConnectionManagerTest. A fetched before/after comparison confirms only their return type annotations changed, with no production Kotlin changes, removed tests, or relaxed assertions. A local reduced Kotlin reproduction compiled to JVM 17 bytecode confirms the inferred method returns a State object and the explicitly typed method returns JVM void. This is a signature reproduction, not execution of the application's test suite.
+
+The CI gate now checks the JUnit reports for six multi-host-related classes and rejects missing, skipped, initialization-error or failed cases; a local copy of the report checker was exercised with the actual failure XML and synthetic passing/skipped reports. The workflow prints detailed JUnit failures on errors and separates APK assembly from unit-test/lint verification. The production code review remains scoped to the unchanged source. A new CI run is necessary to validate actual compilation and execution; real-server and device acceptance still remain pending.
