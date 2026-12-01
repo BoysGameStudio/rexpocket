@@ -161,6 +161,7 @@ internal fun HomeScreen(
     onDisconnect: (String) -> Unit,
     onRetry: (String) -> Unit,
     onProbePath: (String) -> Unit,
+    onDismissHostNotice: (String, Long) -> Unit,
     onSave: (SavedHost) -> Unit,
     onDelete: (String) -> Unit,
     onTailscale: () -> Unit,
@@ -295,7 +296,8 @@ internal fun HomeScreen(
                                 },
                                 onMenu = { menuHost = host },
                             )
-                            if (connected) HostStatus(state, tailnetPaths[host.id], { onRetry(host.id) }, { onProbePath(host.id) })
+                            if (connected) HostStatus(state, tailnetPaths[host.id],
+                                { onRetry(host.id) }, { onProbePath(host.id) }, { onDismissHostNotice(host.id, it) })
                         }
                         if (hostExpanded) {
                             sessions.forEach { row ->
@@ -522,7 +524,7 @@ private fun HostHeader(
 
 /** The line under a connected host: why it is not live, and how the tailnet carries it. */
 @Composable
-private fun HostStatus(state: PocketState, path: TailnetPath?, onRetry: () -> Unit, onProbe: () -> Unit) {
+private fun HostStatus(state: PocketState, path: TailnetPath?, onRetry: () -> Unit, onProbe: () -> Unit, onDismiss: (Long) -> Unit) {
     val problem = rememberSettledProblem(state.phase, state.problem.takeIf { state.phase != Phase.Live })
     if (problem != null) {
         Row(
@@ -533,6 +535,18 @@ private fun HostStatus(state: PocketState, path: TailnetPath?, onRetry: () -> Un
             Text(problemText(problem, state.endpointLabel), color = Colors.danger, fontSize = TextStyles.label, modifier = Modifier.weight(1f))
             Spacer(Modifier.width(12.dp))
             Text(stringResource(R.string.action_retry_now), color = Colors.accent, fontSize = TextStyles.label, fontWeight = FontWeight.Medium)
+        }
+    }
+    if (problem == null) state.notice?.let { notice ->
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(RoundedCornerShape(Radius.chip))
+                .clickable { onDismiss(notice.id) }.padding(start = KEY_TEXT, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(problemText(notice.problem, state.endpointLabel), color = Colors.danger,
+                fontSize = TextStyles.label, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(12.dp))
+            Text(stringResource(R.string.action_dismiss), color = Colors.accent, fontSize = TextStyles.label)
         }
     }
     if (path != null) {

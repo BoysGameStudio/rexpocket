@@ -48,12 +48,13 @@ import me.leaver.rexpocket.update.UpdateState
 
 @Composable
 fun RexPocketApp(model: RexViewModel = viewModel()) {
-    val route by model.route.collectAsState()
+    val terminal by model.terminalUi.collectAsState()
+    val route = terminal.route
+    val pocket = terminal.pocket
+    val selectedHostId = terminal.hostId
+    val terminalEpoch = terminal.epoch
     val hosts by model.hosts.collectAsState()
-    val pocket by model.pocket.collectAsState()
     val hostStates by model.hostStates.collectAsState()
-    val selectedHostId by model.selectedHostId.collectAsState()
-    val terminalEpoch by model.terminalEpoch.collectAsState()
     val font by model.fontScale.collectAsState()
     val terminalTypeface by model.terminalTypeface.collectAsState()
     val terminalFont by model.terminalFont.collectAsState()
@@ -134,6 +135,7 @@ fun RexPocketApp(model: RexViewModel = viewModel()) {
                     onDisconnect = model::disconnect,
                     onRetry = model::retryNow,
                     onProbePath = model::probeTailnetPath,
+                    onDismissHostNotice = model::dismissHostNotice,
                     onSave = model::saveHost,
                     onDelete = model::deleteHost,
                     onTailscale = { tailscaleOpen = true },
