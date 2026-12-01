@@ -127,6 +127,9 @@ class PocketSession(
 
     /** Serializes owning and disowning, so a release cannot be undone by a take that is in flight. */
     private val ownership = Mutex()
+    // Layout creation and user key bindings may create claims other than the explicit pane.
+    // Guard this set with ownership; it belongs to the current control connection.
+    private val possibleImplicitClaims = mutableSetOf<String>()
 
     // Serialize structural snapshots and event application on this host only. Other hosts have
     // independent locks. A delayed attach/view cannot resurrect a session removed by an event.
@@ -241,10 +244,10 @@ class PocketSession(
                     if (!isActive) break
                     trace("connection ended: " + generateSequence(e as Throwable) { it.cause }.joinToString(" <- ") { "${it.javaClass.simpleName}: ${it.message}" })
                     // A connection that was up starts over from the shortest wait.
-                    if (_state.value.phase == Phase.Live) backoff = MIN_BACKOFF_MS
+                    if (_state.value.phase == Phase.Live || _state.value.phase == Phase.Reconnecting) backoff = MIN_BACKOFF_MS
                     _state.update {
                         it.copy(
-                            phase = if (it.phase == Phase.Live) Phase.Reconnecting else Phase.Connecting,
+                            phase = if (it.phase == Phase.Live || it.phase == Phase.Reconnecting) Phase.Reconnecting else Phase.Connecting,
                             problem = e.toProblem(),
                         )
                     }
@@ -358,16 +361,49 @@ class PocketSession(
         inputGeneration.incrementAndGet()
         val inputClient = clientRef.get()
         val drained = withTimeoutOrNull(2_000) { inputDispatch.withLock { true } } == true
+        if (!drained && inputClient != null && clientRef.get() === inputClient) {
+            // Abort before waiting for ownership: a key binding may be holding ownership while
+            // awaiting the same missing reply.
+            abandonControl(inputClient)
+            trace("retired terminal: input acknowledgement uncertain; abandoned control client")
+        }
         ownership.withLock {
-            releaseTrackedClaim(clientRef.get())
-            if (!drained && inputClient != null && clientRef.get() === inputClient) {
-                abandonControl(inputClient)
-                trace("retired terminal: input acknowledgement uncertain; abandoned control client")
-            }
+            releaseAllClaims(clientRef.get())
             _state.update { st ->
                 st.copy(owning = false, released = st.view?.focusedBlock()?.id?.let { it in releasedBlocks } ?: false)
             }
         }
+    }
+
+    /** Caller holds ownership. Release explicit and potentially implicit claims, not other clients' claims. */
+    private suspend fun releaseAllClaims(client: RexClient?) {
+        releaseTrackedClaim(client)
+        val sessions = possibleImplicitClaims.toList()
+        for (sid in sessions) {
+            val released = if (client == null) false else withTimeoutOrNull(2_500) {
+                repeat(2) {
+                    try {
+                        // No block_ids: Rex releases every claim this client has in this session,
+                        // including claims not yet present in the local view.
+                        client.call("session.disown_block", JSONObject().put("session_id", sid), timeoutMs = 1_000)
+                        return@withTimeoutOrNull true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: RexCallException) {
+                        if (e.code == "session_not_found") return@withTimeoutOrNull true
+                    } catch (_: Exception) {
+                    }
+                    delay(100)
+                }
+                false
+            } == true
+            if (!released) {
+                abandonControl(client)
+                trace("retired session $sid: implicit claims unconfirmed; discarded resume token")
+                break
+            }
+        }
+        possibleImplicitClaims.clear()
     }
 
     /** Called under ownership. A successful disown is preferable to any control reconnect. */
@@ -431,6 +467,7 @@ class PocketSession(
             if (expected != null && current !== expected) return
             reconnectToken = null
             abandonedClient = current
+            attached.value = false
             // Publish the loss before an opener waiting for Live can proceed.
             _state.update { if (it.phase == Phase.Live) it.copy(phase = Phase.Reconnecting, owning = false) else it }
             current
@@ -464,7 +501,7 @@ class PocketSession(
         if (ownedSession != sessionId) disownQuietly()
         structure.withLock {
             requireCurrent(client)
-            val reply = client.callWithSequence("session.attach", JSONObject().put("session_id", sessionId))
+            val reply = mutationCall(client, "session.attach", JSONObject().put("session_id", sessionId))
             requireCurrent(client)
             val fromRex = parseView(reply.payload.getJSONObject("view"))
             if (fromRex.sessionId != sessionId) throw NotReadyException("Rex returned a different session")
@@ -508,7 +545,7 @@ class PocketSession(
         val client = liveClient()
         val id = structure.withLock {
             requireCurrent(client)
-            val payload = client.call("session.create", body)
+            val payload = mutationCall(client, "session.create", body).payload
             requireCurrent(client)
             val created = payload.getString("session_id")
             val createdLabel = label?.trim().takeUnless { it.isNullOrEmpty() } ?: created
@@ -621,13 +658,14 @@ class PocketSession(
         val client = liveClient()
         structure.withLock {
             requireCurrent(client)
-            val reply = client.callWithSequence("session.destroy", JSONObject().put("session_id", sid))
+            val reply = mutationCall(client, "session.destroy", JSONObject().put("session_id", sid))
             requireCurrent(client)
             rememberViewSequence(sid, reply.sequence)
             dropSession(sid)
         }
         // Its blocks are gone with it; never clear a claim belonging to another session.
         ownership.withLock {
+            possibleImplicitClaims -= sid
             if (ownedSession == sid) {
                 ownedBlock = null
                 ownedSession = null
@@ -811,6 +849,14 @@ class PocketSession(
                     if (first.isWrite()) {
                         val text = if (batch.size == 1) first.data() else batch.joinToString("") { it.data() }
                         client.writeTerminal(first.payload, text, ::current)
+                    } else if (first.method == "client.key") {
+                        // Rex key bindings can run arbitrary layout actions. Track that session
+                        // even when the resulting new block never reaches our view.
+                        ownership.withLock {
+                            if (!current()) throw NotReadyException("Terminal input was cancelled by navigation")
+                            possibleImplicitClaims += first.target().first
+                            mutationCall(client, first.method, first.payload)
+                        }
                     } else {
                         client.call(first.method, first.payload)
                     }
@@ -914,9 +960,10 @@ class PocketSession(
             }
         } finally {
             attached.value = false
+            _state.update { if (it.phase == Phase.Live) it.copy(phase = Phase.Reconnecting, owning = false) else it }
             withContext(NonCancellable) {
                 try {
-                    ownership.withLock { releaseTrackedClaim(client) }
+                    ownership.withLock { releaseAllClaims(client) }
                 } catch (_: Exception) {
                     abandonControl(client)
                 }
@@ -1418,8 +1465,8 @@ class PocketSession(
             return
         }
         val client = clientRef.get() ?: throw NotReadyException("Not connected yet")
-        if (ownedBlock != null && (ownedBlock != block || ownedSession != sid)) {
-            releaseTrackedClaim(client)
+        if (ownedBlock != block || ownedSession != sid) {
+            releaseAllClaims(client)
         }
         if (synchronized(resumeLock) { abandonedClient === client } || state.value.phase != Phase.Live) {
             throw NotReadyException("Retired control connection")
@@ -1430,8 +1477,8 @@ class PocketSession(
         ownedSession = sid
         ownerClient = client.welcome?.clientId
         claimConfirmed = false
-        client.call(
-            "session.own_block",
+        mutationCall(
+            client, "session.own_block",
             JSONObject()
                 .put("session_id", sid)
                 .put("block_ids", JSONArray().put(block))
@@ -1567,7 +1614,7 @@ class PocketSession(
     }
 
     private suspend fun disownQuietly() {
-        ownership.withLock { releaseTrackedClaim(clientRef.get()) }
+        ownership.withLock { releaseAllClaims(clientRef.get()) }
     }
 
     /**
@@ -1673,8 +1720,25 @@ class PocketSession(
             ?: throw NotReadyException("Not connected yet")
 
     private fun requireCurrent(client: RexClient) {
-        if (clientRef.get() !== client || synchronized(resumeLock) { abandonedClient === client }) {
+        if (clientRef.get() !== client || !attached.value ||
+            synchronized(resumeLock) { abandonedClient === client }) {
             throw ConnectionDroppedException("Obsolete control connection", null)
+        }
+    }
+
+    // A transport timeout or cancellation does not prove the server did not execute a mutation.
+    // Retire the old client rather than resume its potentially unacknowledged effects.
+    private suspend fun mutationCall(client: RexClient, method: String, payload: JSONObject?): ControlReply {
+        requireCurrent(client)
+        try {
+            val reply = client.callWithSequence(method, payload)
+            requireCurrent(client)
+            return reply
+        } catch (e: RexCallException) {
+            throw e
+        } catch (e: Exception) {
+            abandonControl(client)
+            throw e
         }
     }
 
@@ -1682,7 +1746,19 @@ class PocketSession(
         val client = liveClient()
         val sent = System.nanoTime()
         try {
-            val result = client.call(method, payload)
+            val result = when (method) {
+                "session.new_window", "session.new_split" -> ownership.withLock {
+                    requireCurrent(client)
+                    val sid = payload?.optNullableString("session_id")
+                        ?: throw NotReadyException("Missing session for layout mutation")
+                    possibleImplicitClaims += sid
+                    mutationCall(client, method, payload).payload
+                }
+                "block.close", "session.close_window", "session.set_label",
+                "session.set_window_label", "session.set_block_label" ->
+                    mutationCall(client, method, payload).payload
+                else -> client.call(method, payload)
+            }
             requireCurrent(client)
             return result
         } finally {
