@@ -62,7 +62,8 @@ class RexClient(
     private val _events = MutableSharedFlow<JSONObject>(
         replay = 64,
         extraBufferCapacity = 256,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        // A dropped status event leaves a monitor silently stale. Reconnect and bootstrap instead.
+        onBufferOverflow = BufferOverflow.SUSPEND,
     )
     val events: SharedFlow<JSONObject> = _events
 
@@ -226,7 +227,7 @@ class RexClient(
                 }
                 "event" -> {
                     val payload = obj.optJSONObject("payload") ?: return
-                    _events.tryEmit(payload)
+                    if (!_events.tryEmit(payload)) abort()
                 }
             }
         }

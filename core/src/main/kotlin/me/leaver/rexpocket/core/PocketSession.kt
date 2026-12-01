@@ -1,6 +1,7 @@
 package me.leaver.rexpocket.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +26,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -97,6 +100,8 @@ class PocketSession(
     private val httpFactory: () -> OkHttpClient = { RexClient.defaultHttp(socksPort) },
     /** Uploads speak API revision 11 on their own connection, so the live one keeps its contract. */
     private val uploadClientFactory: () -> RexClient = { RexClient(httpFactory(), apiRevision = FileUpload.API_REVISION) },
+    /** Optional shared cap on simultaneous control handshakes across monitored hosts. */
+    private val dialLimiter: Semaphore? = null,
     private val clientFactory: () -> RexClient = { RexClient(httpFactory()) },
 ) {
     private val _state = MutableStateFlow(PocketState(sessions = cachedSessions))
@@ -229,7 +234,9 @@ class PocketSession(
                         _state.update { it.copy(phase = Phase.Failed) }
                         break
                     }
-                    val woken = withTimeoutOrNull(backoff) { retry.receive() } != null
+                    val jitter = if (dialLimiter == null) 0L
+                        else kotlin.random.Random.nextLong(0, maxOf(1L, backoff / 4))
+                    val woken = withTimeoutOrNull(backoff + jitter) { retry.receive() } != null
                     backoff = if (woken) MIN_BACKOFF_MS else (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)
                 }
             }
@@ -403,11 +410,10 @@ class PocketSession(
             if (expected != null && current !== expected) return
             reconnectToken = null
             abandonedClient = current
+            // Publish the loss before an opener waiting for Live can proceed.
+            _state.update { if (it.phase == Phase.Live) it.copy(phase = Phase.Reconnecting, owning = false) else it }
             current
         }
-        // Publish the loss before waking an opener waiting for Live. Never issue a pane RPC
-        // using a connection that was just retired.
-        _state.update { if (it.phase == Phase.Live) it.copy(phase = Phase.Reconnecting, owning = false) else it }
         // An abort also handles a handshake still in progress.
         abandoned?.abort()
         retry.trySend(Unit)
@@ -795,7 +801,8 @@ class PocketSession(
             it.copy(phase = Phase.Connecting, endpointLabel = endpoint.label())
         }
         try {
-            val welcome = client.connect(endpoint, token)
+            val welcome = if (dialLimiter == null) client.connect(endpoint, token)
+                else dialLimiter.withPermit { client.connect(endpoint, token) }
             synchronized(resumeLock) {
                 if (abandonedClient === client) throw ConnectionDroppedException("Client retired during handshake", null)
                 reconnectToken = welcome.reconnectToken
@@ -817,8 +824,10 @@ class PocketSession(
                 }
             }
             coroutineScope {
-                launch {
+                val bootstrapped = CompletableDeferred<Unit>()
+                launch(start = CoroutineStart.UNDISPATCHED) {
                     client.events.collect { event ->
+                        bootstrapped.await()
                         try {
                             onEvent(event)
                         } catch (e: CancellationException) {
@@ -829,9 +838,12 @@ class PocketSession(
                     }
                 }
                 bootstrap()
-                // The bootstrap has joined the preferred session before observers see Live.
-                attached.value = true
-                _state.update { it.copy(phase = Phase.Live, problem = null) }
+                synchronized(resumeLock) {
+                    if (abandonedClient === client) throw ConnectionDroppedException("Client retired during bootstrap", null)
+                    attached.value = true
+                    _state.update { it.copy(phase = Phase.Live, problem = null) }
+                }
+                bootstrapped.complete(Unit)
                 if (!ready.isCompleted) ready.complete(Unit)
                 streams.forEach { it.retryNow() }
                 // Framing a long transcript includes JSON escaping and UTF-8 sizing.
@@ -891,10 +903,22 @@ class PocketSession(
      * with a second of round trip held the whole app at *Connecting* for a second per session.
      * session.view neither attaches nor moves the desktop's focus.
      */
+    private val viewLimiter = Semaphore(4)
+
     private suspend fun loadSessionViews(ids: List<String>, skip: String? = null) = coroutineScope {
         for (id in ids) {
             if (id == skip) continue
-            launch { runCatching { refreshView(id) } }
+            launch {
+                viewLimiter.withPermit {
+                    try {
+                        refreshView(id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        trace("view $id unavailable: ${e.message}")
+                    }
+                }
+            }
         }
     }
 
@@ -1124,7 +1148,8 @@ class PocketSession(
                 continue
             }
             targetSession = sid
-            if (live.view?.sessionId != sid || live.view.allBlocks().none { it.id == blockId }) return@flow
+            val view = live.view ?: return@flow
+            if (view.sessionId != sid || view.allBlocks().none { it.id == blockId }) return@flow
             try {
                 coroutineScope {
                     // The picture is what the person is waiting for, so its stream is asked for at

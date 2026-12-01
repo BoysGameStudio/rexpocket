@@ -705,6 +705,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 cachedSessions = cached,
                 trace = trace,
+                dialLimiter = connections.dialLimiter,
             )
             c.session = s
             c.ready.complete(s)
