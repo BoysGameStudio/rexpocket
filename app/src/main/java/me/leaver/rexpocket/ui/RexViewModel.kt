@@ -146,6 +146,8 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     private val terminalLock = Mutex()
     private val foregroundState = MutableStateFlow(true)
     private var openingJob: Job? = null
+    private var terminalActions: Job? = null
+    private var terminalCleanup: Job? = null
     private var restored = false
     private var watchLabel: String? = null
 
@@ -440,7 +442,11 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     /** Confirm only the key of the host whose dialog was displayed. */
     fun trustSshHostKey(hostId: String, fingerprint: String) {
         val current = store.find(hostId) ?: return
-        if (!current.viaSsh || fingerprint.isBlank()) return
+        val pending = connections[hostId] ?: return
+        val problem = pending.state.problem ?: return
+        if (!current.viaSsh || pending.target != current || fingerprint.isBlank() ||
+            problem.detail != fingerprint ||
+            problem.trouble !in setOf(Trouble.SshHostKeyUnknown, Trouble.SshHostKeyChanged)) return
         saveHost(current.copy(sshHostKey = fingerprint))
         connect(store.find(hostId) ?: return)
     }
@@ -649,12 +655,27 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Cancel actions before releasing a pane; a late Take over must not reclaim it. */
+    private fun queueTerminalCleanup() {
+        val old = session
+        val actions = terminalActions
+        terminalActions = null
+        actions?.cancel()
+        val previous = terminalCleanup
+        terminalCleanup = viewModelScope.launch {
+            previous?.join()
+            actions?.join()
+            if (old != null) terminalLock.withLock { old.deactivateTerminal() }
+        }
+    }
+
     private fun invalidateTerminal() {
         openingJob?.cancel()
         openingJob = null
         _opening.value = null
         _terminalEpoch.value += 1
         route.value = Route.Home
+        queueTerminalCleanup()
         uploadJob?.cancel()
         clearUpload()
     }
@@ -695,6 +716,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         store.setLastHost(target.id)
         val epoch = _terminalEpoch.value
         _opening.value = what
+        val cleanup = terminalCleanup
         openingJob = viewModelScope.launch {
             try {
                 val s = withTimeout(30_000) {
@@ -703,7 +725,8 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
                     if (state.phase != Phase.Live) return@withTimeout null
                     ready
                 } ?: return@launch
-                // The preceding terminal collector has to release its pane before another can take one.
+                // The preceding terminal collector and actions have to finish before another can take a pane.
+                cleanup?.join()
                 terminalLock.withLock {
                     if (selectedConnection !== c || epoch != _terminalEpoch.value) return@withLock
                     try {
@@ -712,7 +735,10 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
                         withContext(NonCancellable) { s.deactivateTerminal() }
                         throw e
                     }
-                    if (selectedConnection === c && epoch == _terminalEpoch.value) route.value = Route.Term
+                    if (selectedConnection === c && epoch == _terminalEpoch.value) {
+                        publish(c, s.state.value)
+                        route.value = Route.Term
+                    }
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
                 c.session?.note(Problem(Trouble.TimedOut, null))
@@ -777,8 +803,13 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
         return channelFlow {
             foregroundState.collectLatest { visible ->
                 if (!visible) return@collectLatest
+                terminalCleanup?.join()
                 terminalLock.withLock {
-                    if (!isCurrentTerminal(epoch) || selectedConnection !== c) return@withLock
+                    if (!isCurrentTerminal(epoch) || selectedConnection !== c ||
+                        s.state.value.view?.focusedBlock()?.id != blockId) {
+                        channel.close()
+                        return@withLock
+                    }
                     try {
                         s.watchPane(blockId).collect { send(it) }
                         channel.close()
@@ -826,6 +857,7 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
             Diagnostics.event(CONN_TAG, "returned: phase ${pocket.value.phase}, $pathKind")
             if (builtInTailnet) viewModelScope.launch(Dispatchers.IO) { tailscaleBox.returned() }
         }
+        if (leaving) queueTerminalCleanup()
         foregroundState.value = visible
         connections.values.forEach { it.session?.setActive(visible) }
         if (visible) updateWatchNotification()
@@ -1083,9 +1115,13 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     fun act(epoch: Long, block: suspend PocketSession.() -> Unit) {
         if (!isCurrentTerminal(epoch) || !foreground) return
         val s = session ?: return
-        viewModelScope.launch {
+        val actions = terminalActions?.takeIf { it.isActive }
+            ?: SupervisorJob(viewModelScope.coroutineContext[Job]).also { terminalActions = it }
+        viewModelScope.launch(actions) {
             if (!isCurrentTerminal(epoch) || session !== s) return@launch
             try {
+                terminalCleanup?.join()
+                if (!isCurrentTerminal(epoch) || session !== s || !foreground) return@launch
                 s.block()
             } catch (e: CancellationException) {
                 throw e
@@ -1096,12 +1132,13 @@ class RexViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun stopConnection(hostId: String) {
-        val c = connections.remove(hostId) ?: return
+        val c = connections[hostId] ?: return
         if (_selectedHostId.value == hostId) {
             invalidateTerminal()
             _selectedHostId.value = null
             _pocket.value = PocketState()
         }
+        connections.remove(hostId)
         _hostStates.value = _hostStates.value - hostId
         _tailnetPaths.value = _tailnetPaths.value - hostId
         c.connectJob?.cancel()

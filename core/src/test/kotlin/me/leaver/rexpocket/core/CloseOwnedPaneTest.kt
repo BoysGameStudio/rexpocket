@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicLong
 class CloseOwnedPaneTest {
     @Test
     fun twoHostsKeepTheirControlConnectionsWhenSwitchingTerminal() = runBlocking {
-        FakeRexForClose(sendBlockClosedEvent = true).use { first ->
+        FakeRexForClose(sendBlockClosedEvent = true, transientDisownErrors = 1).use { first ->
             FakeRexForClose(sendBlockClosedEvent = true).use { second ->
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 val a = PocketSession(first.endpoint)
@@ -55,10 +55,15 @@ class CloseOwnedPaneTest {
                         while (first.ownerOf("block:1") != "client:test" || !first.hasOpenDataStream()) delay(20)
                     }
                     assertNull(second.ownerOf("block:1"))
+                    assertTrue(second.dataConnectCalls.isEmpty())
+                    second.reportProgramStatus("session:1", "block:1", "blocked")
+                    withTimeout(5_000) { b.state.first { it.blockStatus["block:1"]?.state == "blocked" } }
+                    assertNull(a.state.value.blockStatus["block:1"])
                     watchA.cancel()
                     watchA.join()
                     a.deactivateTerminal()
                     assertNull(first.ownerOf("block:1"))
+                    assertEquals(2, first.disownCalls.count { it == "block:1" })
                     assertEquals(Phase.Live, a.state.value.phase)
 
                     val watchB = scope.launch { b.watchPane("block:1").collect { } }
@@ -430,6 +435,7 @@ private class FakeRexForClose(
     private val owners = ConcurrentHashMap<String, String>()
     private val revision = AtomicLong(1)
     private val dataSockets = CopyOnWriteArrayList<WebSocket>()
+    private val controlSockets = CopyOnWriteArrayList<WebSocket>()
     private val heldProcessReply = CompletableDeferred<() -> Unit>()
     private val remainingTransientDisowns = AtomicInteger(transientDisownErrors)
     val disownCalls = CopyOnWriteArrayList<String>()
@@ -449,6 +455,13 @@ private class FakeRexForClose(
 
     fun hasOpenDataStream(): Boolean = dataSockets.isNotEmpty()
 
+    fun reportProgramStatus(sid: String, block: String, state: String) {
+        val event = JSONObject().put("block_id", block).put("name", "program_status_changed")
+            .put("payload", JSONObject().put("id", "agent").put("record",
+                JSONObject().put("state", state).put("app", "codex")))
+        controlSockets.forEach { it.send(sessionEvent(sid, "block_event", event)) }
+    }
+
     suspend fun finishProcessReply() = heldProcessReply.await().invoke()
 
     init {
@@ -463,8 +476,17 @@ private class FakeRexForClose(
     }
 
     private fun control() = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
+            controlSockets += webSocket
+        }
+
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            controlSockets -= webSocket
             webSocket.close(code, reason)
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: okhttp3.Response?) {
+            controlSockets -= webSocket
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {

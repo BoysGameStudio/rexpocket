@@ -319,7 +319,35 @@ class PocketSession(
      */
     suspend fun deactivateTerminal() {
         ownership.withLock {
-            withTimeoutOrNull(2_000) { disownQuietly() }
+            val client = clientRef.get()
+            val block = ownedBlock
+            val sid = ownedSession
+            if (client != null && block != null && sid != null) {
+                // A transient failure must not leave an unattended pane at the phone's size.
+                // Retry the same control connection, then drop only that connection if necessary.
+                val released = withTimeoutOrNull(2_500) {
+                    repeat(2) {
+                        try {
+                            client.call(
+                                "session.disown_block",
+                                JSONObject().put("session_id", sid).put("block_ids", JSONArray().put(block)),
+                                timeoutMs = 1_000,
+                            )
+                            return@withTimeoutOrNull true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: RexCallException) {
+                            if (e.code in setOf("bad_request", "not_found", "session_not_found")) {
+                                return@withTimeoutOrNull true
+                            }
+                        } catch (_: Exception) {
+                        }
+                        delay(100)
+                    }
+                    false
+                } == true
+                if (!released && clientRef.get() === client) reconnectNow()
+            }
             ownedBlock = null
             ownedSession = null
             ownerClient = null
