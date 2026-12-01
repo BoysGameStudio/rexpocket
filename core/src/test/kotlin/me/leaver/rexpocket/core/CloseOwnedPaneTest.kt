@@ -837,7 +837,7 @@ private class FakeRexForClose(
 
     fun destroyUnopenedSession(sid: String) {
         destroyedSessions += sid
-        liveBlocks[sid].orEmpty().forEach { owners.remove(it) }
+        liveBlocks[sid].orEmpty().forEach { phoneClaims -= it; owners.remove(it) }
         controlSockets.forEach {
             it.send(JSONObject().put("type", "event").put("seq", 20)
                 .put("payload", JSONObject().put("type", "session_destroyed")
@@ -917,7 +917,10 @@ private class FakeRexForClose(
             }
             "client.key" -> {
                 scriptClaimsSession?.let { sid ->
-                    liveBlocks[sid].orEmpty().forEach { owners[it] = "client:test" }
+                    liveBlocks[sid].orEmpty().forEach {
+                        phoneClaims += it
+                        owners[it] = "client:test"
+                    }
                 }
                 // A Lua script may mutate state and still allow the key to pass through.
                 webSocket.send(response(id, JSONObject().put("handled", false)))
@@ -928,7 +931,10 @@ private class FakeRexForClose(
                     webSocket.send(error(id, "method_not_found", 404, "detach unavailable"))
                 } else {
                     detachedSessions += sid
-                    liveBlocks[sid].orEmpty().forEach { owners.remove(it, "client:test") }
+                    liveBlocks[sid].orEmpty().forEach {
+                        phoneClaims -= it
+                        owners.remove(it, "client:test")
+                    }
                     webSocket.send(response(id, JSONObject()))
                 }
             }
@@ -1024,6 +1030,7 @@ private class FakeRexForClose(
                 revision.incrementAndGet()
                 // Deliberate conservative fault injection: ownership may be assigned to the
                 // caller before the layout reply is observed. Do not assume Rex always does this.
+                phoneClaims += block
                 owners[block] = "client:test"
                 layoutArrived.complete(Unit)
                 if (!holdLayoutReply) {
@@ -1035,7 +1042,7 @@ private class FakeRexForClose(
                 val blocks = liveBlocks[sid]
                 val trailingBlock = blocks?.firstOrNull() ?: "block:1"
                 destroyedSessions += sid
-                blocks?.forEach { owners.remove(it) }
+                blocks?.forEach { phoneClaims -= it; owners.remove(it) }
                 blocks?.clear()
                 dataSockets.forEach { it.close(4000, "session destroyed") }
                 dataSockets.clear()
@@ -1085,7 +1092,8 @@ private class FakeRexForClose(
                 val requested = payload.optJSONArray("block_ids")
                 val ids = if (requested == null || requested.length() == 0) {
                     wholeSessionDisowns += sid
-                    JSONArray(blocks.filter { owners[it] == "client:test" })
+                    // Whole-session disown also removes non-owning queued claims.
+                    JSONArray(blocks)
                 } else requested
                 for (i in 0 until ids.length()) {
                     val blockId = ids.getString(i)
@@ -1110,6 +1118,7 @@ private class FakeRexForClose(
                 val blocks = liveBlocks[sid]
                 val removed = blocks?.remove(blockId) == true
                 if (removed) {
+                    phoneClaims -= blockId
                     owners.remove(blockId)
                     revision.incrementAndGet()
                     // Match real Rex: closing a block closes its terminal data stream with 4000.
