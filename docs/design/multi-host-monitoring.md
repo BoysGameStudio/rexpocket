@@ -14,14 +14,22 @@ connected again. A host failure does not intentionally stop another host.
 - Home reads state from the host's ID; the eye and search see all live hosts.
   Disconnected hosts show cached session lists, not cached live Agent status.
 - Terminal selection is separate from monitoring. Navigation epochs guard callbacks
-  and the terminal mutex serializes the displayed terminal stream and ownership
-  handoff. A transient release failure is retried; repeated failure may reconnect
-  the affected host rather than leave an unattended pane at the phone's size.
+  and the terminal coordinator explicitly retires streams and actions, waits for
+  predecessor cleanup, and then permits the next terminal. A transient release
+  failure is retried; if release cannot be confirmed, the affected control client
+  is abandoned without reusing its reconnect token. This is a fail-closed client
+  policy, not a guarantee about when the remote server detects transport loss.
 - Background alerts retain all monitored control connections with the existing
   foreground service while the Android process remains alive. Android may still
   terminate the process, and force-stop is not supported as a monitoring state.
 
-## Test commands
+## Pre-build review gate
+
+The `review/multi-host-monitoring` branch is intentionally excluded from automatic
+preview builds. Do not promote it to the CI-enabled feature branch until the
+static/protocol review is accepted. See [the review record](multi-host-review.md).
+
+## Test commands (after the review gate is accepted)
 
 ```sh
 ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
