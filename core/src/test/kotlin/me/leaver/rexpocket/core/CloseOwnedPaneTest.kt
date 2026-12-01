@@ -39,7 +39,7 @@ class CloseOwnedPaneTest {
     @Test
     fun twoHostsKeepTheirControlConnectionsWhenSwitchingTerminal() = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, transientDisownErrors = 1).use { first ->
-            FakeRexForClose(sendBlockClosedEvent = true).use { second ->
+            FakeRexForClose(sendBlockClosedEvent = true, reportedDirectories = mapOf("block:1" to "/tmp/second")).use { second ->
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 val a = PocketSession(first.endpoint)
                 val b = PocketSession(second.endpoint)
@@ -48,7 +48,7 @@ class CloseOwnedPaneTest {
                     b.start(scope)
                     withTimeout(5_000) {
                         a.state.first { it.phase == Phase.Live }
-                        b.state.first { it.phase == Phase.Live }
+                        b.state.first { it.phase == Phase.Live && it.pwd == "/tmp/second" }
                     }
                     val watchA = scope.launch { a.watchPane("block:1").collect { } }
                     withTimeout(5_000) {
@@ -73,6 +73,13 @@ class CloseOwnedPaneTest {
                     assertNull(first.ownerOf("block:1"))
                     assertEquals(Phase.Live, a.state.value.phase)
                     assertEquals(Phase.Live, b.state.value.phase)
+                    assertEquals(1, first.controlConnectionCount.get())
+                    assertEquals(1, second.controlConnectionCount.get())
+                    a.stop()
+                    second.reportProgramStatus("session:1", "block:1", "working")
+                    withTimeout(5_000) { b.state.first { it.blockStatus["block:1"]?.state == "working" } }
+                    assertEquals(Phase.Live, b.state.value.phase)
+                    assertEquals(1, second.controlConnectionCount.get())
                     watchB.cancel()
                     watchB.join()
                     b.deactivateTerminal()
@@ -436,6 +443,7 @@ private class FakeRexForClose(
     private val revision = AtomicLong(1)
     private val dataSockets = CopyOnWriteArrayList<WebSocket>()
     private val controlSockets = CopyOnWriteArrayList<WebSocket>()
+    val controlConnectionCount = AtomicInteger()
     private val heldProcessReply = CompletableDeferred<() -> Unit>()
     private val remainingTransientDisowns = AtomicInteger(transientDisownErrors)
     val disownCalls = CopyOnWriteArrayList<String>()
@@ -478,6 +486,7 @@ private class FakeRexForClose(
     private fun control() = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: okhttp3.Response) {
             controlSockets += webSocket
+            controlConnectionCount.incrementAndGet()
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
