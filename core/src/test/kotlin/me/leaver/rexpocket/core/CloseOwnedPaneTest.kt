@@ -117,6 +117,36 @@ class CloseOwnedPaneTest {
     }
 
     @Test
+    fun statusDeltaDuringReadPreservesOtherAgentRecords() = runBlocking {
+        FakeRexForClose(sendBlockClosedEvent = true,
+            initialSessions = mapOf("session:1" to listOf("block:1")),
+            statusRecordsBeforeReply = JSONArray()
+                .put(JSONObject().put("id", "agent").put("state", "idle"))
+                .put(JSONObject().put("id", "other-agent").put("state", "blocked"))).use { rex ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = PocketSession(rex.endpoint)
+            try {
+                session.start(scope)
+                withTimeout(5_000) { session.awaitReady() }
+                val reply = withTimeout(5_000) { rex.heldStatusReply.await() }
+                rex.reportProgramStatus("session:1", "block:1", "working")
+                withTimeout(5_000) {
+                    session.state.first { it.blockStatus["block:1"]?.state == "working" }
+                }
+                reply()
+                val state = withTimeout(5_000) {
+                    session.state.first { "block:1" in it.statusKnown }
+                }
+                assertEquals("other-agent", state.blockStatus["block:1"]?.id)
+                assertEquals("blocked", state.blockStatus["block:1"]?.state)
+            } finally {
+                session.stop()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
     fun failedBootstrapNeverResumesPartiallyInitializedClient() = runBlocking {
         FakeRexForClose(sendBlockClosedEvent = true, failFirstBootstrap = true).use { rex ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -637,6 +667,7 @@ private class FakeRexForClose(
     private val holdViewForSession: String? = null,
     private val holdLayoutReply: Boolean = false,
     private val failFirstBootstrap: Boolean = false,
+    private val statusRecordsBeforeReply: JSONArray? = null,
 ) : AutoCloseable {
     private val server = MockWebServer()
     private val sessionOrder = CopyOnWriteArrayList(initialSessions.keys)
@@ -662,6 +693,7 @@ private class FakeRexForClose(
     val writeCalls = CopyOnWriteArrayList<String>()
     val heldWriteReply = CompletableDeferred<() -> Unit>()
     val heldViewReply = CompletableDeferred<() -> Unit>()
+    val heldStatusReply = CompletableDeferred<() -> Unit>()
     val layoutArrived = CompletableDeferred<Unit>()
     val wholeSessionDisowns = CopyOnWriteArrayList<String>()
 
@@ -947,7 +979,12 @@ private class FakeRexForClose(
                 owners[blockId]?.let { out.put("owner", it) }
                 webSocket.send(response(id, out))
             }
-            "com.superlogical.terminal.program_status" -> webSocket.send(response(id, JSONObject().put("records", JSONArray())))
+            "com.superlogical.terminal.program_status" -> {
+                val reply = response(id, JSONObject().put("records", statusRecordsBeforeReply ?: JSONArray()))
+                if (statusRecordsBeforeReply == null || !heldStatusReply.complete { webSocket.send(reply); Unit }) {
+                    webSocket.send(reply)
+                }
+            }
             "com.superlogical.terminal.pwd" -> {
                 val dir = reportedDirectories[payload.getString("block_id")]
                 webSocket.send(response(id, JSONObject().put("pwd", dir)))

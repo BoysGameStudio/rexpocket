@@ -170,6 +170,7 @@ class PocketSession(
 
     private class StatusReadUpdates {
         val events = mutableSetOf<String>()
+        val programRecordIds = mutableSetOf<String>()
         var processCwdChanged = false
     }
 
@@ -1123,7 +1124,10 @@ class PocketSession(
         synchronized(statusLock) {
             val reported = reportedDuringRead[block]
             when (name) {
-                "program_status_changed" -> statusRecords[block] = applyStatusEvent(statusRecords[block].orEmpty(), body)
+                "program_status_changed" -> {
+                    statusRecords[block] = applyStatusEvent(statusRecords[block].orEmpty(), body)
+                    reported?.programRecordIds?.add(body.optNullableString("id") ?: "")
+                }
                 "pwd_changed" -> {
                     val pwd = reportedPwd(body)
                     if (pwd == null) pwds -= block else pwds[block] = pwd
@@ -1684,7 +1688,16 @@ class PocketSession(
                         _state.value.views[sid]?.allBlocks()?.none { it.id == block } != false) {
                         return@coroutineScope
                     }
-                    if ("program_status_changed" !in reported.events) statusRecords[block] = records
+                    // The event describes one record, not the entire pane snapshot. Preserve
+                    // untouched records from the read, and the event's replacement or deletion
+                    // for each ID changed while that read was pending.
+                    val eventRecords = statusRecords[block].orEmpty()
+                    statusRecords[block] = records.toMutableMap().apply {
+                        for (id in reported.programRecordIds) {
+                            val eventRecord = eventRecords[id]
+                            if (eventRecord == null) remove(id) else put(id, eventRecord)
+                        }
+                    }
                     if ("pwd_changed" !in reported.events) {
                         if (dir == null) pwds -= block else pwds[block] = dir
                     }
