@@ -444,9 +444,9 @@ class PocketSession(
                 val sessions = response.getJSONArray("sessions")
                 if (sessions.length() > 128) return@withTimeoutOrNull false
                 val ids = (0 until sessions.length()).map {
-                    sessions.getJSONObject(it).getString("session_id").also { id ->
-                        require(id.isNotBlank()) { "Empty session ID in release sweep" }
-                    }
+                    val id = sessions.getJSONObject(it).get("session_id") as? String
+                    require(!id.isNullOrBlank()) { "Invalid session ID in release sweep" }
+                    id
                 }.distinct()
                 // Drop all other individual attachments, without stopping global subscription.
                 for (sid in ids) {
@@ -1511,6 +1511,8 @@ class PocketSession(
 
     private suspend fun ensureOwned(sid: String, block: String) {
         ownership.withLock {
+            liveClient()
+            if (state.value.activeSessionId != sid) throw NotReadyException("Terminal session changed")
             if (block in releasedBlocks) {
                 markReleased()
                 return@withLock
@@ -1539,8 +1541,9 @@ class PocketSession(
         if (ownedBlock != block || ownedSession != sid) {
             releaseAllClaims(client, keepSession = sid)
         }
-        if (synchronized(resumeLock) { abandonedClient === client } || state.value.phase != Phase.Live) {
-            throw NotReadyException("Retired control connection")
+        requireCurrent(client)
+        if (state.value.phase != Phase.Live || state.value.activeSessionId != sid) {
+            throw NotReadyException("Retired terminal target")
         }
         // Record the claim before dispatch. A timeout or cancellation cannot prove that Rex did
         // not process own_block; retirement must still attempt to disown this exact pane.
@@ -1625,11 +1628,13 @@ class PocketSession(
         val ownedBy: String?,
     )
 
-    private fun probeStillCurrent(probe: OwnerProbe, sid: String, block: String): Boolean =
-        clientRef.get() === probe.client && claimEpoch.get() == probe.epoch &&
-            attached.value && state.value.phase == Phase.Live && state.value.activeSessionId == sid &&
-            state.value.view?.takeIf { it.sessionId == sid }?.allBlocks()?.any { it.id == block } == true &&
+    private fun probeStillCurrent(probe: OwnerProbe, sid: String, block: String): Boolean {
+        val st = state.value
+        return clientRef.get() === probe.client && claimEpoch.get() == probe.epoch &&
+            attached.value && st.phase == Phase.Live && st.activeSessionId == sid &&
+            st.view?.takeIf { it.sessionId == sid }?.allBlocks()?.any { it.id == block } == true &&
             block !in releasedBlocks
+    }
 
     private suspend fun ownershipLoop(sid: String, blockId: String) {
         var wait = 0L
