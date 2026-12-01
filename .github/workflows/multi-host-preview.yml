@@ -1,0 +1,116 @@
+name: Multi-host preview tests
+
+on:
+  push:
+    branches: [feat/multi-host-monitoring]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multi-host-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GHOSTTY_ZIG_KEEP_PROXY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: '13114758' # Android command-line tools 19.0
+          log-accepted-android-sdk-licenses: false
+          packages: 'platform-tools platforms;android-36 build-tools;36.1.0 ndk;28.2.13676358'
+
+      - name: Select the pinned Android NDK
+        run: |
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          test -x "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+
+      - name: Test protocol and connection lifecycle
+        run: ./gradlew --no-daemon --console=plain :core:test
+      - name: Fetch and verify the pinned Ghostty source dependencies
+        run: |
+          python3 - <<'PY'
+          import importlib.util, json, os, pathlib, subprocess, tarfile, tempfile
+          spec = importlib.util.spec_from_file_location('ghostty_build', 'tools/build-ghostty.py')
+          builder = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(builder)
+          manifest = json.loads((builder.NATIVE / 'source.json').read_text())
+          cache = builder.BUILD / 'cache'
+          cache.mkdir(parents=True, exist_ok=True)
+          zig_info = manifest['zig']['x86_64-linux']
+          zig_archive = cache / pathlib.Path(zig_info['tarball']).name
+          source_archive = cache / f"ghostty-{manifest['revision']}.tar.gz"
+          builder.download(zig_info['tarball'], zig_info['shasum'], zig_archive)
+          builder.download(manifest['source_url'], manifest['source_sha256'], source_archive)
+          zig_root = cache / zig_archive.name.removesuffix('.tar.xz')
+          source_root = cache / f"ghostty-{manifest['revision']}"
+          builder.extract(zig_archive, zig_root)
+          builder.extract(source_archive, source_root)
+          env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(builder.BUILD / 'zig-cache'))
+          dependencies = json.loads((source_root / 'deps/libghostty-vt-third-party.json').read_text())
+          for dependency in dependencies['third_party']:
+              if dependency['kind'] != 'zig-package':
+                  continue
+              with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as temporary:
+                  temporary = pathlib.Path(temporary)
+                  archive = temporary / 'package.tar.gz'
+                  subprocess.run(['curl', '-fsSL', '--retry', '3', '--connect-timeout', '20',
+                      '--max-time', '300', dependency['url'], '-o', str(archive)], check=True)
+                  unpacked = temporary / 'unpacked'
+                  unpacked.mkdir()
+                  with tarfile.open(archive) as tar:
+                      tar.extractall(unpacked, filter='data')
+                  roots = list(unpacked.iterdir())
+                  if len(roots) != 1 or not roots[0].is_dir():
+                      raise RuntimeError('Unexpected dependency archive layout')
+                  # Fetch the package directory: Zig 0.17's no-save archive fetch
+                  # otherwise recompresses an extra top-level directory into its cache.
+                  result = subprocess.run([str(zig_root / 'zig'), 'fetch', str(roots[0])],
+                      cwd=source_root, env=env, check=True, text=True, capture_output=True)
+                  if result.stdout.strip() != dependency['hash']:
+                      raise RuntimeError(f"Dependency hash mismatch: {dependency['name']}")
+                  print(f"Verified {dependency['name']}: {dependency['hash']}")
+          PY
+
+      - name: Test and assemble the Android client
+        run: ./gradlew --no-daemon --console=plain --max-workers=2 :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rexpocket-multi-host-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rexpocket-multi-host-test-reports
+          path: |
+            core/build/test-results/test/
+            app/build/test-results/testDebugUnitTest/
+            app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+          retention-days: 14
